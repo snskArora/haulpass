@@ -2,6 +2,8 @@ package hauler
 
 import (
 	"fmt"
+	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,7 +104,7 @@ func (c *compressor) pack(src []byte) (out []byte, worth bool) {
 	c.mu.Unlock()
 	dst, _ := c.pool.Get().([]byte)
 	out = enc.EncodeAll(src, dst[:0])
-	if len(out) >= len(src)/10*9 {
+	if len(src)-len(out) < len(src)/minSavingPart {
 		c.release(out)
 		return nil, false
 	}
@@ -137,6 +139,7 @@ type tuner struct {
 	at        int
 	net, cpu  int
 	n         int
+	packed    int
 	readerHot atomic.Bool
 
 	now      func() time.Time
@@ -146,6 +149,9 @@ type tuner struct {
 	lastMove int
 	hold     int
 }
+
+// minSavingPart: a frame travels compressed only when that saves at least one part in this many (2%).
+const minSavingPart = 50
 
 const (
 	tunerWindow = 16
@@ -171,7 +177,7 @@ func (t *tuner) clock() time.Time {
 	return time.Now()
 }
 
-func (t *tuner) observe(streamWait time.Duration, raw int) {
+func (t *tuner) observe(streamWait time.Duration, raw int, packed bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.start.IsZero() {
@@ -179,6 +185,9 @@ func (t *tuner) observe(streamWait time.Duration, raw int) {
 	}
 	t.n++
 	t.bytes += uint64(raw)
+	if packed {
+		t.packed++
+	}
 	switch {
 	case streamWait > busyWait:
 		t.net++
@@ -202,7 +211,8 @@ func (t *tuner) observe(streamWait time.Duration, raw int) {
 	default:
 		move := 0
 		switch {
-		case t.net*4 >= t.n*3 && t.at < len(t.tiers)-1:
+		// more effort only pays when the data shrinks at all
+		case t.net*4 >= t.n*3 && t.packed*2 >= t.n && t.at < len(t.tiers)-1:
 			move = 1
 		case t.cpu*4 >= t.n*3 && t.at >= 0:
 			move = -1
@@ -210,7 +220,7 @@ func (t *tuner) observe(streamWait time.Duration, raw int) {
 		t.at += move
 		t.lastMove, t.prevRate = move, rate
 	}
-	t.n, t.net, t.cpu, t.bytes, t.start = 0, 0, 0, 0, now
+	t.n, t.net, t.cpu, t.packed, t.bytes, t.start = 0, 0, 0, 0, 0, now
 }
 
 // fileState tracks whether one large file is worth compressing: it starts from a test of the first chunk and re-tests now and then.
@@ -241,4 +251,26 @@ func (f *fileState) note(shrunk bool) {
 	if f.misses++; f.misses >= giveUpAfter {
 		f.on = false
 	}
+}
+
+// DefaultSkip lists file types that are compressed already; they are sent raw without being tested.
+var DefaultSkip = strings.Fields(`mkv mp4 m4v mov avi webm wmv flv ts m2ts mpg mpeg 3gp
+	mp3 aac m4a flac ogg opus wma
+	jpg jpeg png gif webp heic heif avif
+	zip gz tgz bz2 tbz2 xz txz zst lz4 br 7z rar
+	pdf docx xlsx pptx odt ods odp epub
+	apk jar deb rpm`)
+
+func skipSet(types []string) map[string]bool {
+	set := map[string]bool{}
+	for _, t := range types {
+		if t = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(t), ".")); t != "" {
+			set[t] = true
+		}
+	}
+	return set
+}
+
+func (r *run) rawType(name string) bool {
+	return r.skip[strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))]
 }

@@ -8,6 +8,7 @@ Built and tested (2026-12-14), all from the command line:
 
 | Area | State |
 |---|---|
+| `haulpass`, `haulpass tui` | the TUI: two panes (local, target), multi-select, new target folders, a queue of hauls, overall and per-file progress, conflict prompt, profile switcher, session-only settings, mouse. See [The TUI](#the-tui). |
 | `haulpass haul` (alias `send`) | plan, preflight (required paths, free space, conflicts, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp |
 | Hashes | sha256, xxh3-128, BLAKE3, each checked against its reference answer |
 | Targets | SSH with a password asked once, or `local` for a folder on the same machine |
@@ -21,7 +22,7 @@ Built and tested (2026-12-14), all from the command line:
 | Output | a progress bar over the whole haul by bytes with `(x/y files) (a/b size)`, rate and ETA; a closing line with bytes sent, bytes on the wire and the compression effort; `--dry-run`; `--json` with a closing summary line |
 | Locking | one transfer per root at a time |
 
-Not built yet: the TUI, plugins and hooks, agent install and the housekeeping timer, scan and import, `haulpass customs` (the scheduled check), path probe, bandwidth limit, doctor, receipts, metrics, the release workflow.
+Not built yet: plugins and hooks, agent install and the housekeeping timer, scan and import, `haulpass customs` (the scheduled check), path probe, bandwidth limit, doctor, receipts, metrics, the release workflow.
 
 Known limits of what exists:
 
@@ -86,14 +87,15 @@ An idle connection is probed every 15 seconds; one that does not answer is close
 
 ## Compression
 
-zstd, always in memory. No temporary file is created on the source or the target; the only extra disk use is the resume journal.
+zstd, always in memory. No temporary file is created on the source or the target; what is being received sits in a hidden part file beside its destination, which is also what a later run resumes from.
 
 | Case | Behaviour |
 |---|---|
 | Small files (under `batch_below`, default 5 MiB) | packed in memory into a batch, compressed as one unit, sent as one frame. One round trip per batch; each file keeps its own hash, read-back check and ledger entry. |
-| Large files (from `compress_above`, default 64 MiB) | the first chunk is test-compressed, with a re-test every 32 chunks. Chunks are compressed independently; one that does not shrink by a tenth travels raw. |
+| Large files (from `compress_above`, default 64 MiB) | the first chunk is test-compressed, with a re-test every 32 chunks. Chunks are compressed independently; one that saves less than 2% travels raw. |
 | Files in between | travel uncompressed. |
-| `auto` | the effort moves while the transfer runs: up when chunks wait for a free connection, down (as far as "off") when connections wait for the compressor. A move that costs more than a tenth of throughput is undone. |
+| Compressed file types (`no_compress`) | never tested and always sent raw: video, audio, images, archives, office files and packages by extension (`mkv`, `mp4`, `jpg`, `zip`, `pdf` and so on). The key replaces the built-in list; `none` tests every type. A batch made only of such files is not tested either. |
+| `auto` | the effort moves while the transfer runs: up when chunks wait for a free connection and at least half of them shrank, down (as far as "off") when connections wait for the compressor. A move that costs more than a tenth of throughput is undone. |
 
 The pure-Go zstd has four effort tiers, roughly zstd 1, 3, 7 and 11; numeric levels map onto them, so `level_min` and `level_max` select a range of tiers.
 
@@ -161,13 +163,32 @@ Adding a reference or changing the default edits only that line, so comments in 
 |---|---|
 | `to` | `user@host[:port]`, or `local` |
 | `root` | absolute root folder on the target |
-| `dest` | default folder below the root |
+| `dest` | folder below the root that the sources are copied into (`-d`). A source file lands in it under its own name; a source folder (`-s`, repeatable) is copied recursively and its contents land in it, without the folder's own name. Two sources landing on the same path are refused before anything is sent. |
 | `hash`, `ledger` | ledger hash and file name |
 | `streams`, `chunk_size`, `memory` | parallel connections, chunk size, buffer cap |
 | `min_free`, `require_paths` | preflight checks |
-| `compression`, `level`, `level_min`, `level_max`, `batch_below`, `compress_above` | compression |
+| `compression`, `level`, `level_min`, `level_max`, `batch_below`, `compress_above`, `no_compress` | compression |
 | `trash_days` | retention of replaced files |
 | `agent_path`, `known_hosts` | SSH details |
+
+## The TUI
+
+`haulpass` with no arguments, or `haulpass tui`, opens it with the default profile; `--profile`, or `--to` and `--root`, choose another target.
+
+| Part | What it does |
+|---|---|
+| Left pane | local files. `space` selects files and folders, `a` all or none, `.` shows dot files. The selection survives moving between folders. |
+| Right pane | the target below the root, read over a read-only stream that takes no lock. `+` marks a file stamped in the ledger, `?` one on the target that the ledger does not know. `n` names a new folder; it is created by the first haul into it. |
+| `c` or `F5` | queues the selection into the folder open on the right. The selected files travel as one haul. Each selected folder is a haul of its own into a folder of the same name, as a file manager would copy it. |
+| Queue | hauls run one after another; more can be added while one runs. `x` cancels the running one and keeps what reached the target. |
+| Bottom panel | the overall bar by bytes with `(x/y files) (a/b size)`, rate and ETA, up to three files in flight with their phase (hauling or customs), and the log. |
+| Conflict | a refused haul opens a prompt listing the files. `y` enables overwrite for that one haul; the next haul is refused again. |
+| `p` | switches profile (not while a haul runs). |
+| `e` | settings for this session: every config key can be changed, checked before it is accepted, and forgotten when haulpass exits. The config file is not touched. |
+| Password | asked once per target on connecting, kept in memory until haulpass exits, never written. The headless `haul` keeps it for one run only. |
+| Mouse | click focuses a pane and picks a row; the wheel scrolls. |
+
+Keys: `tab` switches pane, arrows or `hjkl` move, `enter` opens, `backspace` goes up, `r` rereads, `?` shows help, `q` quits.
 
 ## Plugins
 

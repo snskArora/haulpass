@@ -226,3 +226,24 @@ func TestBatchingCanBeSwitchedOff(t *testing.T) {
 		t.Fatalf("only %d writes for 30 files sent one by one", frames.Load())
 	}
 }
+
+func TestCompressedFileTypesSkipTheTest(t *testing.T) {
+	src := t.TempDir()
+	text := bytes.Repeat([]byte("the same line again and again\n"), 40000)
+	os.WriteFile(filepath.Join(src, "film.MKV"), text, 0o644)
+	run := func(skip []string) *hauler.Result {
+		opt := options(t.TempDir(), "sha256")
+		opt.Compression, opt.TestAbove, opt.BatchBelow, opt.SkipCompress = hauler.CompressOn, 1, -1, skip
+		res, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := run(nil); res.Wire != res.Raw {
+		t.Fatalf("an .mkv was compressed: %d bytes sent as %d", res.Raw, res.Wire)
+	}
+	if res := run([]string{}); res.Wire >= res.Raw/2 {
+		t.Fatalf("with an empty list the file should be compressed: %d sent as %d", res.Raw, res.Wire)
+	}
+}

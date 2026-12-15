@@ -28,6 +28,8 @@ message Hello {
   bool control = 6;
   string ledger = 7;
   int64 trash_seconds = 8;
+  // browse opens a read-only stream: no session, no lock, only List and Bye.
+  bool browse = 9;
 }
 
 message HelloReply {
@@ -154,4 +156,20 @@ message Have {
 message HaveReply {
   Status status = 1;
   bool have = 2;
+}
+
+message List {
+  string path = 1;
+}
+
+message ListEntry {
+  string name = 1;
+  bool dir = 2;
+  uint64 size = 3;
+  bool stamped = 4;
+}
+
+message ListReply {
+  Status status = 1;
+  repeated ListEntry entries = 2;
 }

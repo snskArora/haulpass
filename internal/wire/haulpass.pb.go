@@ -135,15 +135,17 @@ func (x *Status) GetMessage() string {
 }
 
 type Hello struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Protocol      uint32                 `protobuf:"varint,1,opt,name=protocol,proto3" json:"protocol,omitempty"`
-	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
-	Root          string                 `protobuf:"bytes,3,opt,name=root,proto3" json:"root,omitempty"`
-	Hash          string                 `protobuf:"bytes,4,opt,name=hash,proto3" json:"hash,omitempty"`
-	Session       string                 `protobuf:"bytes,5,opt,name=session,proto3" json:"session,omitempty"`
-	Control       bool                   `protobuf:"varint,6,opt,name=control,proto3" json:"control,omitempty"`
-	Ledger        string                 `protobuf:"bytes,7,opt,name=ledger,proto3" json:"ledger,omitempty"`
-	TrashSeconds  int64                  `protobuf:"varint,8,opt,name=trash_seconds,json=trashSeconds,proto3" json:"trash_seconds,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Protocol     uint32                 `protobuf:"varint,1,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	Version      string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	Root         string                 `protobuf:"bytes,3,opt,name=root,proto3" json:"root,omitempty"`
+	Hash         string                 `protobuf:"bytes,4,opt,name=hash,proto3" json:"hash,omitempty"`
+	Session      string                 `protobuf:"bytes,5,opt,name=session,proto3" json:"session,omitempty"`
+	Control      bool                   `protobuf:"varint,6,opt,name=control,proto3" json:"control,omitempty"`
+	Ledger       string                 `protobuf:"bytes,7,opt,name=ledger,proto3" json:"ledger,omitempty"`
+	TrashSeconds int64                  `protobuf:"varint,8,opt,name=trash_seconds,json=trashSeconds,proto3" json:"trash_seconds,omitempty"`
+	// browse opens a read-only stream: no session, no lock, only List and Bye.
+	Browse        bool `protobuf:"varint,9,opt,name=browse,proto3" json:"browse,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -232,6 +234,13 @@ func (x *Hello) GetTrashSeconds() int64 {
 		return x.TrashSeconds
 	}
 	return 0
+}
+
+func (x *Hello) GetBrowse() bool {
+	if x != nil {
+		return x.Browse
+	}
+	return false
 }
 
 type HelloReply struct {
@@ -1514,6 +1523,170 @@ func (x *HaveReply) GetHave() bool {
 	return false
 }
 
+type List struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *List) Reset() {
+	*x = List{}
+	mi := &file_haulpass_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *List) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*List) ProtoMessage() {}
+
+func (x *List) ProtoReflect() protoreflect.Message {
+	mi := &file_haulpass_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use List.ProtoReflect.Descriptor instead.
+func (*List) Descriptor() ([]byte, []int) {
+	return file_haulpass_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *List) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+type ListEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Dir           bool                   `protobuf:"varint,2,opt,name=dir,proto3" json:"dir,omitempty"`
+	Size          uint64                 `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	Stamped       bool                   `protobuf:"varint,4,opt,name=stamped,proto3" json:"stamped,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEntry) Reset() {
+	*x = ListEntry{}
+	mi := &file_haulpass_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEntry) ProtoMessage() {}
+
+func (x *ListEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_haulpass_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEntry.ProtoReflect.Descriptor instead.
+func (*ListEntry) Descriptor() ([]byte, []int) {
+	return file_haulpass_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *ListEntry) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ListEntry) GetDir() bool {
+	if x != nil {
+		return x.Dir
+	}
+	return false
+}
+
+func (x *ListEntry) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *ListEntry) GetStamped() bool {
+	if x != nil {
+		return x.Stamped
+	}
+	return false
+}
+
+type ListReply struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Status        *Status                `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	Entries       []*ListEntry           `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListReply) Reset() {
+	*x = ListReply{}
+	mi := &file_haulpass_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListReply) ProtoMessage() {}
+
+func (x *ListReply) ProtoReflect() protoreflect.Message {
+	mi := &file_haulpass_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListReply.ProtoReflect.Descriptor instead.
+func (*ListReply) Descriptor() ([]byte, []int) {
+	return file_haulpass_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *ListReply) GetStatus() *Status {
+	if x != nil {
+		return x.Status
+	}
+	return nil
+}
+
+func (x *ListReply) GetEntries() []*ListEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
 var File_haulpass_proto protoreflect.FileDescriptor
 
 const file_haulpass_proto_rawDesc = "" +
@@ -1521,7 +1694,7 @@ const file_haulpass_proto_rawDesc = "" +
 	"\x0ehaulpass.proto\x12\vhaulpass.v1\"I\n" +
 	"\x06Status\x12%\n" +
 	"\x04code\x18\x01 \x01(\x0e2\x11.haulpass.v1.CodeR\x04code\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"\xd6\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\xee\x01\n" +
 	"\x05Hello\x12\x1a\n" +
 	"\bprotocol\x18\x01 \x01(\rR\bprotocol\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x12\n" +
@@ -1530,7 +1703,8 @@ const file_haulpass_proto_rawDesc = "" +
 	"\asession\x18\x05 \x01(\tR\asession\x12\x18\n" +
 	"\acontrol\x18\x06 \x01(\bR\acontrol\x12\x16\n" +
 	"\x06ledger\x18\a \x01(\tR\x06ledger\x12#\n" +
-	"\rtrash_seconds\x18\b \x01(\x03R\ftrashSeconds\"o\n" +
+	"\rtrash_seconds\x18\b \x01(\x03R\ftrashSeconds\x12\x16\n" +
+	"\x06browse\x18\t \x01(\bR\x06browse\"o\n" +
 	"\n" +
 	"HelloReply\x12+\n" +
 	"\x06status\x18\x01 \x01(\v2\x13.haulpass.v1.StatusR\x06status\x12\x1a\n" +
@@ -1621,7 +1795,17 @@ const file_haulpass_proto_rawDesc = "" +
 	"\bchecksum\x18\x04 \x01(\x06R\bchecksum\"L\n" +
 	"\tHaveReply\x12+\n" +
 	"\x06status\x18\x01 \x01(\v2\x13.haulpass.v1.StatusR\x06status\x12\x12\n" +
-	"\x04have\x18\x02 \x01(\bR\x04have*d\n" +
+	"\x04have\x18\x02 \x01(\bR\x04have\"\x1a\n" +
+	"\x04List\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\"_\n" +
+	"\tListEntry\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
+	"\x03dir\x18\x02 \x01(\bR\x03dir\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x04R\x04size\x12\x18\n" +
+	"\astamped\x18\x04 \x01(\bR\astamped\"j\n" +
+	"\tListReply\x12+\n" +
+	"\x06status\x18\x01 \x01(\v2\x13.haulpass.v1.StatusR\x06status\x120\n" +
+	"\aentries\x18\x02 \x03(\v2\x16.haulpass.v1.ListEntryR\aentries*d\n" +
 	"\x04Code\x12\x06\n" +
 	"\x02OK\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\x10\n" +
@@ -1646,7 +1830,7 @@ func file_haulpass_proto_rawDescGZIP() []byte {
 }
 
 var file_haulpass_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_haulpass_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_haulpass_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_haulpass_proto_goTypes = []any{
 	(Code)(0),              // 0: haulpass.v1.Code
 	(*Status)(nil),         // 1: haulpass.v1.Status
@@ -1673,6 +1857,9 @@ var file_haulpass_proto_goTypes = []any{
 	(*ByeReply)(nil),       // 22: haulpass.v1.ByeReply
 	(*Have)(nil),           // 23: haulpass.v1.Have
 	(*HaveReply)(nil),      // 24: haulpass.v1.HaveReply
+	(*List)(nil),           // 25: haulpass.v1.List
+	(*ListEntry)(nil),      // 26: haulpass.v1.ListEntry
+	(*ListReply)(nil),      // 27: haulpass.v1.ListReply
 }
 var file_haulpass_proto_depIdxs = []int32{
 	0,  // 0: haulpass.v1.Status.code:type_name -> haulpass.v1.Code
@@ -1690,11 +1877,13 @@ var file_haulpass_proto_depIdxs = []int32{
 	19, // 12: haulpass.v1.BatchReply.results:type_name -> haulpass.v1.BatchResult
 	1,  // 13: haulpass.v1.ByeReply.status:type_name -> haulpass.v1.Status
 	1,  // 14: haulpass.v1.HaveReply.status:type_name -> haulpass.v1.Status
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	1,  // 15: haulpass.v1.ListReply.status:type_name -> haulpass.v1.Status
+	26, // 16: haulpass.v1.ListReply.entries:type_name -> haulpass.v1.ListEntry
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_haulpass_proto_init() }
@@ -1708,7 +1897,7 @@ func file_haulpass_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_haulpass_proto_rawDesc), len(file_haulpass_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   24,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

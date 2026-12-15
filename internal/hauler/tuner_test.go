@@ -1,6 +1,7 @@
 package hauler
 
 import (
+	"crypto/rand"
 	"testing"
 	"time"
 
@@ -11,6 +12,8 @@ type fakeClock struct{ t time.Time }
 
 func (c *fakeClock) now() time.Time { return c.t }
 
+var rawData bool
+
 // feed runs whole windows; each observation ships 1 MiB and takes perChunk on the fake clock.
 func feed(tn *tuner, c *fakeClock, wait time.Duration, readerHeldUp bool, perChunk time.Duration, windows int) {
 	if readerHeldUp {
@@ -20,7 +23,7 @@ func feed(tn *tuner, c *fakeClock, wait time.Duration, readerHeldUp bool, perChu
 	}
 	for i := 0; i < windows*tunerWindow; i++ {
 		c.t = c.t.Add(perChunk)
-		tn.observe(wait, 1<<20)
+		tn.observe(wait, 1<<20, !rawData)
 	}
 }
 
@@ -87,5 +90,34 @@ func TestFixedLevelHasNoTuner(t *testing.T) {
 	}
 	if _, err := newCompressor(Options{Compression: "zip"}); err == nil {
 		t.Fatal("unknown mode accepted")
+	}
+}
+
+func TestTunerDoesNotClimbOnDataThatDoesNotShrink(t *testing.T) {
+	tn, c := newTuner(t)
+	rawData = true
+	defer func() { rawData = false }()
+	before, _ := tn.level()
+	feed(tn, c, 50*time.Millisecond, false, 100*time.Millisecond, 6)
+	if after, ok := tn.level(); !ok || after != before {
+		t.Fatalf("effort moved from %v to %v on a slow link carrying incompressible data", before, after)
+	}
+}
+
+func TestSavingUnderTwoPercentTravelsRaw(t *testing.T) {
+	c, err := newCompressor(Options{Compression: CompressOn, Level: 3, Streams: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.close()
+	noise := make([]byte, 1<<20)
+	rand.Read(noise)
+	if _, worth := c.pack(noise); worth {
+		t.Fatal("random data was sent compressed")
+	}
+	// 5% zeros in noise: saves about 5%, which the old one-tenth rule threw away
+	mixed := append(make([]byte, len(noise)/20), noise[len(noise)/20:]...)
+	if out, worth := c.pack(mixed); !worth || len(mixed)-len(out) < len(mixed)/50 {
+		t.Fatalf("a 5%% saving was not taken (worth=%v)", worth)
 	}
 }

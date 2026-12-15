@@ -55,7 +55,7 @@ func makeTree(t *testing.T) (dir string, content map[string][]byte) {
 }
 
 func options(root, hash string) hauler.Options {
-	return hauler.Options{Root: root, Dest: "videos", Hash: hash, Streams: 3, ChunkSize: chunk, MemoryCap: 8 * chunk}
+	return hauler.Options{Root: root, Dest: "videos/trip", Hash: hash, Streams: 3, ChunkSize: chunk, MemoryCap: 8 * chunk}
 }
 
 func checkTarget(t *testing.T, root, hash string, content map[string][]byte) {
@@ -471,4 +471,45 @@ func TestLockSurvivesLosingTheFirstConnection(t *testing.T) {
 		t.Fatalf("%v armed=%v checked=%v", err, armed.Load(), checked)
 	}
 	checkTarget(t, root, "sha256", content)
+}
+
+func TestBrowserListsBelowTheRootWithoutTakingTheLock(t *testing.T) {
+	src, _ := makeTree(t)
+	root := t.TempDir()
+	opt := options(root, "sha256")
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(root, "videos", "trip", "loose.txt"), []byte("x"), 0o644)
+	b, err := hauler.Browse(context.Background(), agent.Local{}, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	top, err := b.List("")
+	if err != nil || len(top) != 1 || top[0].Name != "videos" || !top[0].Dir {
+		t.Fatalf("root listing shows haulpass's own files or misses the folder: %+v %v", top, err)
+	}
+	ents, err := b.List("videos/trip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]hauler.Entry{}
+	for _, e := range ents {
+		seen[e.Name] = e
+	}
+	if !seen["sub"].Dir || !seen["tiny.txt"].Stamped || seen["loose.txt"].Stamped || seen["loose.txt"].Name == "" {
+		t.Fatalf("listing wrong: %+v", ents)
+	}
+	if _, err := b.List("../outside"); err == nil {
+		t.Fatal("a path outside the root was listed")
+	}
+	if _, err := os.Stat(filepath.Join(t.TempDir(), ".haulpass")); err == nil {
+		t.Fatal("unexpected state folder")
+	}
+	// a haul still runs while the browser is open
+	os.WriteFile(filepath.Join(src, "new.txt"), []byte("new"), 0o644)
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
+		t.Fatal("haul beside an open browser:", err)
+	}
 }

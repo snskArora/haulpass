@@ -4,7 +4,7 @@ File sync with a customs desk. Haul -> verify -> record. No pass, no stamp.
 
 Verified file transfer to servers you own, with a terminal UI: files are hauled to the target, read back from its disk at customs, and only those that pass are stamped into the ledger.
 
-**Status: early.** The transfer core, compression, resume, overwrite with trash and config profiles work from the command line. The TUI, plugins, agent install and the rest of the v1 list are not built yet. [wiki.md](wiki.md) has the full design and says what exists.
+**Status: early.** The transfer core, compression, resume, overwrite with trash, config profiles and the TUI work. Plugins, agent install and the rest of the v1 list are not built yet. [wiki.md](wiki.md) has the full design and says what exists.
 
 ## Why another transfer tool
 
@@ -50,8 +50,8 @@ The server side is the same binary, started over your existing SSH login. There 
 
 ```bash
 go build -o haulpass ./cmd/haulpass
-./haulpass haul --to local --root /srv/library --dest "videos/trip" ~/trip
-./haulpass haul --to user@host --root /srv/library --dest "videos/trip" ~/trip
+./haulpass haul --to local --root /srv/library -d "videos/trip" -s ~/trip
+./haulpass haul --to user@host --root /srv/library -d "videos/trip" -s ~/trip
 ```
 
 `--to local` targets a folder on the same machine. A remote target needs the Linux binary at `~/.local/bin/haulpass` on it (or `--agent-path`).
@@ -60,12 +60,13 @@ With a profile, the settings live in the config file:
 
 ```bash
 ./haulpass config create library   # asks for target, root, hash and the rest
-./haulpass haul ~/trip             # uses the default profile
-./haulpass haul --profile library --dest "videos/other" ~/trip
+./haulpass haul -s ~/trip          # uses the default profile, its dest included
+./haulpass haul --profile library -d "videos/other" -s ~/trip
 ```
 
 | Command | What |
 |---|---|
+| `haulpass` or `haulpass tui` | the full-screen interface: local files left, target right, queue below. `?` lists the keys |
 | `haul` | send, check at customs, stamp. `--dry-run`, `--overwrite`, `--json` |
 | `config create`, `update`, `list`, `show`, `use`, `example`, `path` | profiles |
 
@@ -82,6 +83,7 @@ With a profile, the settings live in the config file:
 | streams | [internal/transport](internal/transport/README.md) |
 | ledger | [internal/ledger](internal/ledger/README.md) |
 | config | [internal/config](internal/config/README.md) |
+| TUI | [internal/tui](internal/tui/README.md) |
 
 ## Licence
 

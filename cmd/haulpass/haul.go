@@ -42,18 +42,26 @@ func configPath(cmd *cobra.Command) (string, error) {
 func haulCmd() *cobra.Command {
 	var (
 		profile                              string
+		sources                              []string
 		asJSON, dryRun, acceptNew, overwrite bool
 	)
 	cmd := &cobra.Command{
-		Use:     "haul [--profile name | --to user@host --root /path] [--dest folder] <file or folder>...",
+		Use:     "haul [--profile name | --to user@host --root /path] -d <folder below root> -s <file or folder> [-s ...]",
 		Aliases: []string{"send"},
 		Short:   "Haul files to the target, pass them through customs there, then stamp them into the ledger",
 		Long: `Haul files to the target, pass them through customs there, then stamp them into the ledger.
 
+Every --src is copied into the --dest folder, which is a path below --root on the target. A file lands in --dest
+under its own name. A folder is copied recursively and its contents land in --dest, not the folder itself: to
+keep the folder's name, end --dest with it. Two sources that would land on the same path are refused.
+
 Settings come from a profile: the one named by --profile, or the default profile when --to is not given.
 Any setting flag overrides the profile for this run only.`,
-		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			args = append(sources, args...)
+			if len(args) == 0 {
+				return errors.New("nothing to haul: give at least one --src (-s)")
+			}
 			s, err := settings(cmd, profile)
 			if err != nil {
 				return err
@@ -67,7 +75,7 @@ Any setting flag overrides the profile for this run only.`,
 			var dialer transport.Dialer
 			if *s.To == "local" {
 				dialer = agent.Local{Options: agent.Options{Version: version}}
-			} else if dialer, err = sshDialer(*s.To, text(s.AgentPath, ".local/bin/haulpass"), text(s.KnownHosts, ""), acceptNew); err != nil {
+			} else if dialer, err = sshDialer(*s.To, text(s.AgentPath, ".local/bin/haulpass"), text(s.KnownHosts, ""), acceptNew, askPassword(*s.To)); err != nil {
 				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
@@ -85,8 +93,8 @@ Any setting flag overrides the profile for this run only.`,
 			case dryRun:
 				fmt.Fprintf(errOut, "dry run: %d already on the target, nothing sent\n", res.Skipped)
 			default:
-				fmt.Fprintf(errOut, "\r\033[K%d stamped, %d skipped, %d failed, %s in %s\n",
-					res.Sent, res.Skipped, len(res.Failed), human(res.Bytes), took)
+				fmt.Fprintf(errOut, "\r\033[K%d stamped, %d skipped, %d failed, %s in %s%s\n",
+					res.Sent, res.Skipped, len(res.Failed), human(res.Bytes), took, over(res.Streams))
 				if res.Raw > 0 {
 					fmt.Fprintf(errOut, "compression: %s sent as %s (%.1f%% saved), effort at the end: %s\n",
 						human(res.Raw), human(res.Wire), 100*(1-float64(res.Wire)/float64(res.Raw)), res.Level)
@@ -98,8 +106,13 @@ Any setting flag overrides the profile for this run only.`,
 	f := cmd.Flags()
 	f.StringVar(&profile, "profile", "", "profile to use")
 	for _, field := range config.Fields() {
+		if field.Key == "dest" {
+			f.StringP("dest", "d", "", "folder below the root that the sources are copied into")
+			continue
+		}
 		f.String(flagName(field.Key), "", field.Question)
 	}
+	f.StringArrayVarP(&sources, "src", "s", nil, "file or folder to haul; repeat for more")
 	f.BoolVar(&overwrite, "overwrite", false, "let this one transfer replace files whose content differs")
 	f.BoolVar(&acceptNew, "accept-new-host-key", false, "record the key of a host not yet in known_hosts")
 	f.BoolVar(&dryRun, "dry-run", false, "plan and check, send nothing")
@@ -178,6 +191,7 @@ func options(s config.Settings) (hauler.Options, error) {
 		MemoryCap:    int64(size(s.Memory)),
 		MinFree:      size(s.MinFree),
 		RequirePaths: s.RequirePaths,
+		SkipCompress: s.NoCompress,
 		Compression:  text(s.Compression, ""),
 		Level:        number(s.Level),
 		LevelMin:     number(s.LevelMin),
@@ -192,6 +206,9 @@ func options(s config.Settings) (hauler.Options, error) {
 	if s.CompressAbove != nil && opt.TestAbove == 0 {
 		opt.TestAbove = 1
 	}
+	if len(opt.SkipCompress) == 1 && opt.SkipCompress[0] == "none" {
+		opt.SkipCompress = []string{}
+	}
 	if s.TrashDays != nil {
 		if *s.TrashDays == 0 {
 			opt.Trash = -1
@@ -202,7 +219,7 @@ func options(s config.Settings) (hauler.Options, error) {
 	return opt, nil
 }
 
-func sshDialer(target, agentPath, knownHosts string, acceptNew bool) (transport.Dialer, error) {
+func sshDialer(target, agentPath, knownHosts string, acceptNew bool, prompt func() (string, error)) (transport.Dialer, error) {
 	userName, host, ok := strings.Cut(target, "@")
 	if !ok {
 		host = userName
@@ -262,12 +279,6 @@ func sshDialer(target, agentPath, knownHosts string, acceptNew bool) (transport.
 		accepted = key.Marshal()
 		return nil
 	}
-	prompt := func() (string, error) {
-		fmt.Fprintf(os.Stderr, "%s password: ", target)
-		b, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Fprintln(os.Stderr)
-		return string(b), err
-	}
 	return &transport.SSH{
 		Addr:              host,
 		User:              userName,
@@ -310,6 +321,15 @@ func knownAlgorithms(check ssh.HostKeyCallback, addr string) []string {
 	return out
 }
 
+func askPassword(target string) func() (string, error) {
+	return func() (string, error) {
+		fmt.Fprintf(os.Stderr, "%s password: ", target)
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		return string(b), err
+	}
+}
+
 // explain adds what to do about the two failures a first run against a new target usually hits.
 func explain(err error, agentPath string) error {
 	if err == nil {
@@ -323,6 +343,16 @@ func explain(err error, agentPath string) error {
 		return fmt.Errorf("%w\nhaulpass is not installed on the target at %s; copy the Linux binary there, or point --agent-path at it", err, agentPath)
 	}
 	return err
+}
+
+func over(streams int) string {
+	switch {
+	case streams < 1:
+		return ""
+	case streams == 1:
+		return " over 1 stream"
+	}
+	return fmt.Sprintf(" over %d streams", streams)
 }
 
 func shellQuote(s string) string {

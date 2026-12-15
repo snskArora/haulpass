@@ -49,6 +49,9 @@ type Options struct {
 	// TestAbove: files of at least this size are tested for compression.
 	BatchBelow int
 	TestAbove  int64
+	// SkipCompress lists file extensions that are never tested for compression. Nil means DefaultSkip;
+	// an empty list tests every type.
+	SkipCompress []string
 	// Overwrite lets this one transfer replace files whose content differs. Replaced files are kept in the
 	// target's trash for Trash (default 5 days); a negative Trash deletes them at once.
 	Overwrite bool
@@ -84,6 +87,9 @@ func (o *Options) Defaults() {
 	if o.TestAbove == 0 {
 		o.TestAbove = 64 << 20
 	}
+	if o.SkipCompress == nil {
+		o.SkipCompress = DefaultSkip
+	}
 	if o.Trash == 0 {
 		o.Trash = 5 * 24 * time.Hour
 	}
@@ -118,8 +124,17 @@ type Result struct {
 	// Raw is the file data put on the wire this run, Wire what it weighed after compression.
 	Raw, Wire uint64
 	// Level is the compression effort at the end of the run.
-	Level  string
-	Failed map[string]error
+	Level string
+	// Streams is how many connections carried the haul.
+	Streams int
+	Failed  map[string]error
+}
+
+// ConflictError lists what the target already holds under the same paths with other content.
+type ConflictError struct{ Paths []string }
+
+func (e *ConflictError) Error() string {
+	return fmt.Sprintf("refused, the target already has:\n  %s\noverwrite must be enabled for this transfer to replace files", strings.Join(e.Paths, "\n  "))
 }
 
 // RemoteError is a refusal reported by the agent, as opposed to a broken connection.
@@ -203,6 +218,7 @@ type run struct {
 	bufs    chan []byte
 	comp    *compressor
 	kept    atomic.Uint64
+	skip    map[string]bool
 	raw     atomic.Uint64
 	wired   atomic.Uint64
 	emitMu  sync.Mutex
@@ -243,7 +259,8 @@ func (r *run) emit(e Event) {
 	r.emitFn(e)
 }
 
-// Haul transfers the sources into Dest below Root on the target the dialer reaches.
+// Haul transfers the sources into Dest below Root on the target the dialer reaches. A source file lands in Dest
+// under its own name; a source folder is walked and its contents land in Dest, without the folder's own name.
 func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []string, events func(Event)) (*Result, error) {
 	opt.Defaults()
 	if opt.ChunkSize > wire.MaxPayload {
@@ -267,7 +284,7 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	r := &run{ctx: ctx, cancel: cancel, opt: opt, dialer: dialer, session: hex.EncodeToString(id), emitFn: events, comp: comp, open: map[*conn]struct{}{}}
+	r := &run{ctx: ctx, cancel: cancel, opt: opt, dialer: dialer, session: hex.EncodeToString(id), emitFn: events, comp: comp, open: map[*conn]struct{}{}, skip: skipSet(opt.SkipCompress)}
 	stop := context.AfterFunc(ctx, r.interrupt)
 	defer stop()
 	for _, w := range warnings {
@@ -427,7 +444,7 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 		}()
 	}
 	wg.Wait()
-	res.Raw, res.Wire, res.Level = r.raw.Load(), r.wired.Load(), r.comp.describe()
+	res.Raw, res.Wire, res.Level, res.Streams = r.raw.Load(), r.wired.Load(), r.comp.describe(), int(r.live.Load())
 	if kept := r.kept.Load(); kept > 0 {
 		r.emit(Event{Kind: Note, Bytes: kept, Message: fmt.Sprintf("resumed: %d bytes were already on the target from an earlier run", kept)})
 	}
@@ -520,7 +537,7 @@ func collect(sources []string, dest string) ([]item, []string, error) {
 			if err != nil {
 				return err
 			}
-			return add(p, filepath.Join(base, sub), fi)
+			return add(p, sub, fi)
 		})
 		if err != nil {
 			return nil, nil, err
@@ -623,7 +640,7 @@ func (r *run) ship(m proto.Message, payload []byte, raw int) (reply proto.Messag
 			return cerr
 		})
 		if r.comp != nil && r.comp.tuner != nil {
-			r.comp.tuner.observe(wait, raw)
+			r.comp.tuner.observe(wait, raw, len(payload) < raw)
 		}
 		if err == nil {
 			r.raw.Add(uint64(raw))
@@ -722,7 +739,7 @@ func (r *run) plan(items []item, res *Result) ([]item, error) {
 		}
 	}
 	if len(conflicts) > 0 {
-		return nil, fmt.Errorf("refused, the target already has:\n  %s\noverwrite must be enabled for this transfer to replace files", strings.Join(conflicts, "\n  "))
+		return nil, &ConflictError{Paths: conflicts}
 	}
 	if pre.FreeBytes < need || pre.FreeBytes-need < r.opt.MinFree {
 		return nil, fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", need, pre.FreeBytes, r.opt.MinFree)
@@ -765,7 +782,7 @@ func (r *run) sendChunks(it item) ([]byte, error) {
 		return firstErr != nil
 	}
 	var state *fileState
-	if r.comp != nil && int64(it.size) >= r.opt.TestAbove {
+	if r.comp != nil && int64(it.size) >= r.opt.TestAbove && !r.rawType(it.rel) {
 		state = &fileState{}
 	}
 	var offset uint64

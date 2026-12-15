@@ -24,7 +24,7 @@ func run(t *testing.T, stdin string, args ...string) (stdout, stderr string, err
 func answers(t *testing.T, set map[string]string) string {
 	t.Helper()
 	order := []string{"to", "root", "dest", "hash", "ledger", "streams", "chunk_size", "memory", "min_free", "require_paths",
-		"compression", "level", "level_min", "level_max", "batch_below", "compress_above", "trash_days", "agent_path", "known_hosts"}
+		"compression", "level", "level_min", "level_max", "batch_below", "compress_above", "no_compress", "trash_days", "agent_path", "known_hosts"}
 	var b strings.Builder
 	for _, k := range order {
 		b.WriteString(set[k] + "\n")
@@ -41,7 +41,7 @@ func TestCreateProfileThenHaulWithIt(t *testing.T) {
 	os.MkdirAll(src, 0o755)
 	os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello customs"), 0o600)
 
-	in := answers(t, map[string]string{"to": "local", "root": root, "dest": "in", "hash": "xxh3-128", "streams": "2"})
+	in := answers(t, map[string]string{"to": "local", "root": root, "dest": "in/trip", "hash": "xxh3-128", "streams": "2"})
 	if _, errOut, err := run(t, in, "--config", cfg, "config", "create", "lab"); err != nil {
 		t.Fatal(err, errOut)
 	}
@@ -63,10 +63,10 @@ func TestCreateProfileThenHaulWithIt(t *testing.T) {
 		t.Fatal("the profile's hash was not used:", err)
 	}
 
-	if _, _, err := run(t, "", "--config", cfg, "haul", "--dest", "other", "--hash", "sha256", src); err != nil {
+	if _, _, err := run(t, "", "--config", cfg, "haul", "-d", "other", "--hash", "sha256", "-s", src); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "other", "trip", "a.txt")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "other", "a.txt")); err != nil {
 		t.Fatal("a flag did not override the profile:", err)
 	}
 
@@ -151,7 +151,7 @@ func TestDryRunListsAndSendsNothing(t *testing.T) {
 	os.MkdirAll(src, 0o755)
 	os.WriteFile(filepath.Join(src, "a.txt"), []byte("x"), 0o600)
 	out, errOut, err := run(t, "", "--config", filepath.Join(dir, "none.toml"), "haul", "--to", "local", "--root", root, "--dry-run", src)
-	if err != nil || !strings.Contains(errOut, "would haul  trip/a.txt") {
+	if err != nil || !strings.Contains(errOut, "would haul  a.txt") {
 		t.Fatal(out, errOut, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "trip")); err == nil {

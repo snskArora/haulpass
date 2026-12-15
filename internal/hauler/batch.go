@@ -69,7 +69,15 @@ func (r *run) haulBatch(b *batch, record func(item, error)) {
 		m.Files = append(m.Files, &wire.BatchFile{Path: it.rel, Size: it.size, Hash: b.sums[i], MtimeNs: it.mtime.UnixNano(), Overwrite: it.replace})
 	}
 	payload := b.data
-	packed, worth := r.comp.pack(b.data)
+	var packed []byte
+	worth := false
+	for _, it := range b.items {
+		// a batch made only of compressed types is not worth a test
+		if !r.rawType(it.rel) {
+			packed, worth = r.comp.pack(b.data)
+			break
+		}
+	}
 	if worth {
 		m.Flags, m.RawLen, payload = wire.FlagCompressed, uint32(len(b.data)), packed
 	}

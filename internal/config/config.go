@@ -37,6 +37,7 @@ type Settings struct {
 	LevelMax      *int     `toml:"level_max,omitempty" ask:"Highest level auto may use"`
 	BatchBelow    *string  `toml:"batch_below,omitempty" ask:"Files smaller than this travel in batches, for example 5MiB"`
 	CompressAbove *string  `toml:"compress_above,omitempty" ask:"Files larger than this are tested for compression, for example 64MiB"`
+	NoCompress    []string `toml:"no_compress,omitempty" ask:"File types never tested for compression, comma separated (\"none\" tests every type)"`
 	TrashDays     *float64 `toml:"trash_days,omitempty" ask:"Days a replaced file stays in the trash (0 deletes at once)"`
 	AgentPath     *string  `toml:"agent_path,omitempty" ask:"haulpass binary on the target"`
 	KnownHosts    *string  `toml:"known_hosts,omitempty" ask:"known_hosts file (empty for ~/.ssh/known_hosts)"`

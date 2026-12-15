@@ -23,9 +23,11 @@ func newRoot() *cobra.Command {
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		Args:          cobra.NoArgs,
+		RunE:          func(cmd *cobra.Command, _ []string) error { return runTUI(cmd, "", false) },
 	}
 	root.PersistentFlags().String("config", "", "config file (default: see \"haulpass config path\")")
-	root.AddCommand(agentCmd(), haulCmd(), configCmd())
+	root.AddCommand(agentCmd(), haulCmd(), configCmd(), tuiCmd())
 	return root
 }
 

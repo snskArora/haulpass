@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type state struct {
 	algo     string
 	ledger   *ledger.Ledger
 	lock     *os.File
+	browse   bool
 	verified map[string][]byte
 	dec      *zstd.Decoder
 	raw      []byte
@@ -84,9 +86,20 @@ func (s *state) handle(m proto.Message, payload []byte) proto.Message {
 	if _, ok := m.(*wire.Hello); !ok && s.root == "" {
 		return &wire.HelloReply{Status: st(wire.Code_ERROR, errors.New("hello expected first"))}
 	}
+	if s.browse {
+		switch m := m.(type) {
+		case *wire.List:
+			return s.list(m)
+		case *wire.Bye:
+			return &wire.ByeReply{}
+		}
+		return &wire.ListReply{Status: st(wire.Code_ERROR, fmt.Errorf("a browse stream cannot carry %T", m))}
+	}
 	switch m := m.(type) {
 	case *wire.Hello:
 		return s.hello(m)
+	case *wire.List:
+		return s.list(m)
 	case *wire.Preflight:
 		return s.preflight(m)
 	case *wire.Chunk:
@@ -143,6 +156,15 @@ func (s *state) hello(m *wire.Hello) *wire.HelloReply {
 	}
 	if strings.ContainsAny(name, "/\\") {
 		r.Status = st(wire.Code_BAD_PATH, fmt.Errorf("ledger name %q must not contain a path", name))
+		return r
+	}
+	if m.Browse {
+		// read-only: the ledger is opened without creating the state folder
+		if s.ledger, err = ledger.Open(filepath.Join(root, name), ""); err != nil {
+			r.Status = st(wire.Code_ERROR, err)
+			return r
+		}
+		s.root, s.algo, s.browse = root, hashes.Name(m.Hash), true
 		return r
 	}
 	if err := s.session(root, m.Session, m.Control); err != nil {
@@ -671,4 +693,48 @@ func (l Local) Dial(ctx context.Context) (transport.Stream, error) {
 		_ = Serve(server, l.Options)
 	}()
 	return client, nil
+}
+
+// list reads one folder below the root for the browser. Haulpass's own files are left out.
+func (s *state) list(m *wire.List) *wire.ListReply {
+	r := &wire.ListReply{}
+	rel := strings.Trim(m.Path, "/")
+	dir := s.root
+	if rel != "" {
+		var err error
+		if dir, err = resolve(s.root, rel); err != nil {
+			r.Status = st(wire.Code_BAD_PATH, err)
+			return r
+		}
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		r.Status = fail(err)
+		return r
+	}
+	_ = s.ledger.Refresh()
+	for _, e := range ents {
+		name := e.Name()
+		if name == StateDir || strings.HasSuffix(name, partSuffix) || strings.HasPrefix(name, ".haulpass") || (rel == "" && strings.HasPrefix(name, ".manifest.")) {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			if t, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				fi = t
+			}
+		}
+		ent := &wire.ListEntry{Name: name, Dir: fi.IsDir()}
+		if fi.Mode().IsRegular() {
+			ent.Size = uint64(fi.Size())
+			_, ent.Stamped = s.ledger.Hash(path.Join(rel, name))
+		} else if !fi.IsDir() {
+			continue
+		}
+		r.Entries = append(r.Entries, ent)
+	}
+	return r
 }

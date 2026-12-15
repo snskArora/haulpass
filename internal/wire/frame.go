@@ -46,6 +46,8 @@ const (
 	TByeReply
 	THave
 	THaveReply
+	TList
+	TListReply
 )
 
 func typeOf(m proto.Message) (Type, error) {
@@ -88,6 +90,10 @@ func typeOf(m proto.Message) (Type, error) {
 		return THave, nil
 	case *HaveReply:
 		return THaveReply, nil
+	case *List:
+		return TList, nil
+	case *ListReply:
+		return TListReply, nil
 	}
 	return 0, fmt.Errorf("wire: unknown message %T", m)
 }
@@ -132,6 +138,10 @@ func newMessage(t Type) (proto.Message, error) {
 		return &Have{}, nil
 	case THaveReply:
 		return &HaveReply{}, nil
+	case TList:
+		return &List{}, nil
+	case TListReply:
+		return &ListReply{}, nil
 	}
 	return nil, fmt.Errorf("wire: unknown frame type %d", t)
 }
