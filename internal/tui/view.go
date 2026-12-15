@@ -121,7 +121,11 @@ func (m *Model) localLines(w, rows int) []string {
 }
 
 func (m *Model) remoteLines(w, rows int) []string {
-	lines := []string{bold.Render(fit("Target  "+tailFit(shown(m.rel), max(w-10, 10)), w))}
+	at := m.where(m.rel)
+	if t := m.target(); t != "" && t != "local" {
+		at = t + ":" + at
+	}
+	lines := []string{bold.Render(fit("Target  "+tailFit(at, max(w-10, 10)), w))}
 	switch {
 	case m.remoteErr != nil:
 		for _, part := range strings.Split(m.remoteErr.Error(), "\n") {
@@ -184,7 +188,7 @@ func (m *Model) bottomLines(w int) []string {
 				tail += "  ETA " + clock(time.Duration(float64(j.total-sent)/rate*float64(time.Second)))
 			}
 		}
-		head := fmt.Sprintf("haul %d -> %s ", j.id, tailFit(shown(j.dest), 24))
+		head := fmt.Sprintf("haul %d -> %s ", j.id, tailFit(m.where(j.dest), 32))
 		if waiting > 0 {
 			tail += fmt.Sprintf("  +%d waiting", waiting)
 		}
@@ -229,7 +233,7 @@ func (m *Model) modalView() string {
 		add(bold.Render("Password for "+m.target()), "", m.input.View(), "",
 			dim.Render("Kept in memory until haulpass exits. Never written anywhere."), dim.Render("enter connect   esc cancel"))
 	case folderModal:
-		add(bold.Render("New folder in "+shown(m.rel)), "", m.input.View(), "",
+		add(bold.Render("New folder in "+m.where(m.rel)), "", m.input.View(), "",
 			dim.Render("It is created on the target by the first haul into it."), dim.Render("enter open   esc cancel"))
 	case conflictModal:
 		j := m.conflict

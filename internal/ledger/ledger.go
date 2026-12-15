@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/snskArora/haulpass/internal/fsx"
@@ -126,6 +127,17 @@ func (l *Ledger) Hash(rel string) ([]byte, bool) {
 	}
 	b, _ := hex.DecodeString(s)
 	return b, true
+}
+
+// Entries returns every path in the ledger with its hash, sorted by path.
+func (l *Ledger) Entries() []Entry {
+	out := make([]Entry, 0, len(l.byPath))
+	for p, h := range l.byPath {
+		b, _ := hex.DecodeString(h)
+		out = append(out, Entry{p, b})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
 }
 
 func (l *Ledger) Paths(sum []byte) []string {

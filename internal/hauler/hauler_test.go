@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -511,5 +512,38 @@ func TestBrowserListsBelowTheRootWithoutTakingTheLock(t *testing.T) {
 	os.WriteFile(filepath.Join(src, "new.txt"), []byte("new"), 0o644)
 	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
 		t.Fatal("haul beside an open browser:", err)
+	}
+}
+
+func TestHaulingAFileOntoItselfIsRefused(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "docs"), 0o755)
+	os.WriteFile(filepath.Join(root, "docs", "a.txt"), []byte("a"), 0o644)
+	opt := options(root, "sha256")
+	opt.Dest, opt.SameMachine = "docs", true
+	_, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{filepath.Join(root, "docs")}, nil)
+	if err == nil || !strings.Contains(err.Error(), "same file") {
+		t.Fatalf("not refused: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".manifest.sha256")); err == nil {
+		t.Fatal("a refused haul wrote a ledger")
+	}
+	opt.Dest = "copy"
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{filepath.Join(root, "docs")}, nil); err != nil {
+		t.Fatal("a different folder on the same machine must work:", err)
+	}
+}
+
+func TestBandwidthLimitSlowsTheHaul(t *testing.T) {
+	src := t.TempDir()
+	os.WriteFile(filepath.Join(src, "big.bin"), bytes.Repeat([]byte{7}, 3<<20), 0o644)
+	opt := options(t.TempDir(), "sha256")
+	opt.ChunkSize, opt.Compression, opt.BatchBelow, opt.Limit = 1<<20, hauler.CompressOff, -1, 2<<20
+	start := time.Now()
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 900*time.Millisecond {
+		t.Fatalf("3 MiB at 2 MiB/s finished in %v", took)
 	}
 }

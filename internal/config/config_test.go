@@ -182,7 +182,7 @@ func TestFieldsRoundTrip(t *testing.T) {
 		if f.Key == "file" {
 			t.Fatal("file must not be asked")
 		}
-		val := map[string]string{"streams": "8", "level": "3", "level_min": "2", "level_max": "9", "trash_days": "2.5", "require_paths": ".a, .b"}[f.Key]
+		val := map[string]string{"streams": "8", "level": "3", "level_min": "2", "level_max": "9", "trash_days": "2.5", "verify_days": "30", "require_paths": ".a, .b"}[f.Key]
 		if val == "" {
 			val = "x"
 		}

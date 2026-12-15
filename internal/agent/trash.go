@@ -52,6 +52,9 @@ func (s *state) trash(full, rel string) (string, error) {
 	return besideRel, err
 }
 
+// PurgeTrash is purgeTrash for the housekeeping command.
+func PurgeTrash(root string, keep time.Duration, now time.Time) { purgeTrash(root, keep, now) }
+
 // purgeTrash deletes trashed files older than keep. Errors are ignored: whatever is left is tried again next time.
 func purgeTrash(root string, keep time.Duration, now time.Time) {
 	base := filepath.Join(root, StateDir, trashDir)

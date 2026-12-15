@@ -27,7 +27,7 @@ type SSH struct {
 	KeepAlive time.Duration
 }
 
-func (d *SSH) Dial(ctx context.Context) (Stream, error) {
+func (d *SSH) connect(ctx context.Context) (*ssh.Client, error) {
 	nd := net.Dialer{Timeout: d.Timeout}
 	c, err := nd.DialContext(ctx, "tcp", d.Addr)
 	if err != nil {
@@ -44,7 +44,64 @@ func (d *SSH) Dial(ctx context.Context) (Stream, error) {
 		c.Close()
 		return nil, err
 	}
-	client := ssh.NewClient(cc, chans, reqs)
+	return ssh.NewClient(cc, chans, reqs), nil
+}
+
+// Shell is one SSH connection for running plain commands on the target, as the agent install does.
+type Shell struct{ client *ssh.Client }
+
+func (d *SSH) Shell(ctx context.Context) (*Shell, error) {
+	c, err := d.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &Shell{c}, nil
+}
+
+// Run executes command with stdin fed to it and returns what it printed. A non-zero exit is an error carrying stderr.
+func (s *Shell) Run(command string, stdin io.Reader) (string, error) {
+	sess, err := s.client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer sess.Close()
+	var errOut tail
+	sess.Stdin, sess.Stderr = stdin, &errOut
+	out, err := sess.Output(command)
+	if err != nil {
+		if msg := errOut.String(); msg != "" {
+			return string(out), fmt.Errorf("%w: %s", err, msg)
+		}
+		return string(out), err
+	}
+	return string(out), nil
+}
+
+// RunTo is Run with the command's output streamed to out as it arrives.
+func (s *Shell) RunTo(command string, stdin io.Reader, out io.Writer) error {
+	sess, err := s.client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	var errOut tail
+	sess.Stdin, sess.Stdout, sess.Stderr = stdin, out, &errOut
+	if err := sess.Run(command); err != nil {
+		if msg := errOut.String(); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Shell) Close() error { return s.client.Close() }
+
+func (d *SSH) Dial(ctx context.Context) (Stream, error) {
+	client, err := d.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
 	sess, err := client.NewSession()
 	if err != nil {
 		client.Close()

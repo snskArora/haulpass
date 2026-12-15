@@ -293,18 +293,20 @@ func (m *Model) startNext() tea.Cmd {
 	}
 	for _, j := range m.jobs {
 		if j.state == queued {
-			m.say(fmt.Sprintf("haul %d started -> %s", j.id, shown(j.dest)))
+			m.say(fmt.Sprintf("haul %d started -> %s", j.id, m.where(j.dest)))
 			return j.launch(m.dialer, m.opt)
 		}
 	}
 	return nil
 }
 
-func shown(rel string) string {
-	if rel == "" {
-		return "/"
+// where is rel as an absolute path on the target.
+func (m *Model) where(rel string) string {
+	root := "/"
+	if m.settings.Root != nil {
+		root = *m.settings.Root
 	}
-	return "/" + rel
+	return path.Join(root, rel)
 }
 
 // enqueue turns the selection into hauls: the chosen files go into the open target folder in one haul,
@@ -326,7 +328,7 @@ func (m *Model) enqueue() tea.Cmd {
 	add := func(sources []string, dest string) {
 		m.nextID++
 		m.jobs = append(m.jobs, &job{id: m.nextID, sources: sources, dest: dest})
-		m.say(fmt.Sprintf("haul %d queued: %d source(s) -> %s", m.nextID, len(sources), shown(dest)))
+		m.say(fmt.Sprintf("haul %d queued: %d source(s) -> %s", m.nextID, len(sources), m.where(dest)))
 	}
 	for _, p := range picked {
 		fi, err := os.Stat(p)

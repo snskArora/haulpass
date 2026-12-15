@@ -9,6 +9,11 @@ Built and tested (2026-12-14), all from the command line:
 | Area | State |
 |---|---|
 | `haulpass`, `haulpass tui` | the TUI: two panes (local, target), multi-select, new target folders, a queue of hauls, overall and per-file progress, conflict prompt, profile switcher, session-only settings, mouse. See [The TUI](#the-tui). |
+| `haulpass agent install` (alias `upgrade`) | puts this binary on one or more targets over SSH and replaces an older copy; see [Agent](#agent) |
+| `haulpass customs` (alias `verify`) | reads every ledger file back on the target and compares hashes; `--scan` adds files the ledger does not know; `--path` narrows it |
+| `haulpass import` | stamps files that reached the target another way, each proven equal to its original |
+| `haulpass housekeeping` | trash purge, stale part files, verify when due; `agent install --timer` schedules it on the target |
+| `haulpass doctor` | connection, agent version, root, required paths, free space, ledger, last verify |
 | `haulpass haul` (alias `send`) | plan, preflight (required paths, free space, conflicts, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp |
 | Hashes | sha256, xxh3-128, BLAKE3, each checked against its reference answer |
 | Targets | SSH with a password asked once, or `local` for a folder on the same machine |
@@ -22,7 +27,7 @@ Built and tested (2026-12-14), all from the command line:
 | Output | a progress bar over the whole haul by bytes with `(x/y files) (a/b size)`, rate and ETA; a closing line with bytes sent, bytes on the wire and the compression effort; `--dry-run`; `--json` with a closing summary line |
 | Locking | one transfer per root at a time |
 
-Not built yet: plugins and hooks, agent install and the housekeeping timer, scan and import, `haulpass customs` (the scheduled check), path probe, bandwidth limit, doctor, receipts, metrics, the release workflow.
+Not built yet: plugins and hooks (mergerfs, Jellyfin, btrfs, ledger formats), the path probe that sets the stream count, transfer receipts, metrics for node-exporter, the `ffprobe` check of sources, SSH key login, and agent builds for other platforms embedded in the release.
 
 Known limits of what exists:
 
@@ -168,8 +173,25 @@ Adding a reference or changing the default edits only that line, so comments in 
 | `streams`, `chunk_size`, `memory` | parallel connections, chunk size, buffer cap |
 | `min_free`, `require_paths` | preflight checks |
 | `compression`, `level`, `level_min`, `level_max`, `batch_below`, `compress_above`, `no_compress` | compression |
+| `limit` | bandwidth cap per second over all streams, for example `20MiB` |
+| `verify_days`, `housekeeping` | scheduled verify (off unless set) and when the timer runs (systemd calendar time, default `daily`) |
 | `trash_days` | retention of replaced files |
 | `agent_path`, `known_hosts` | SSH details |
+
+## Verify, scan, import, housekeeping, doctor
+
+These run on the target, where the files are. For an SSH target the client starts the same haulpass there in local mode and reads its findings back, so only findings cross the network.
+
+| Command | What it does |
+|---|---|
+| `haulpass customs` | for every file in the ledger: drop it from the page cache, read it back from the disk, hash, compare. Findings: `missing`, `mismatch`, `unreadable`. Exit status is non-zero when anything is found. Changes nothing. |
+| `haulpass customs --scan` | also walks the library and reports `untracked`: files on the disk that the ledger does not list. |
+| `haulpass import -d <folder> -s <originals>` | for files that arrived another way. Each original is hashed here; the copy at the matching path on the target is read back and hashed there; an equal copy gets its ledger line. A different or missing copy is refused. A file with no original cannot be imported. |
+| `haulpass housekeeping` | deletes trash older than `trash_days`, deletes part files untouched for `--part-days` (default 7), and runs a whole-library verify when `verify_days` is set and the last one is older. Does nothing while a transfer holds the root. |
+| `haulpass agent install --profile <name> --timer` | writes a systemd user service and timer on the target (`haulpass-<name>.timer`, no root needed) that run housekeeping on the `housekeeping` schedule. Without `loginctl enable-linger` on the target it only runs while that user is logged in; the command says so. |
+| `haulpass doctor` | checks settings, SSH login, agent version, root, required paths, free space against `min_free`, the ledger and the last verify. |
+
+A damaged or missing file is repaired by hauling its original again with `--overwrite`.
 
 ## The TUI
 
@@ -207,9 +229,24 @@ A plugin that runs on the agent executes on the target as your user, so it is in
 
 ## Agent
 
-Each client binary embeds the Linux agent builds, so client and agent versions always match.
+The agent is the same binary, started over SSH as `haulpass agent`. It installs into the home folder, without root.
 
-`haulpass agent install <target>...` (or `--all`) asks for each host's password first, then installs in parallel into the home directory, without root, and reports per target. During install it offers to add a systemd user timer (no root) for housekeeping: trash purge and other expiry work, daily by default, schedule set in config. Housekeeping also starts a scheduled verify when a profile has enabled one and it is due.
+Planned and not built yet: each release binary embeds the Linux agent builds, so client and agent always match on any client platform; and during install it offers to add a systemd user timer (no root) for housekeeping: trash purge and other expiry work, daily by default, schedule set in config. Housekeeping also starts a scheduled verify when a profile has enabled one and it is due.
+
+### Install and upgrade
+
+`haulpass agent install` and `haulpass agent upgrade` are the same command: it installs where nothing is there and replaces what differs.
+
+| Step | What happens |
+|---|---|
+| Targets | every `--profile` and `--to` given, both repeatable; with neither, the default profile. A `local` target is skipped. |
+| Platform | `uname -sm` on the target must match this binary. For another OS or CPU, build for it and pass `--binary <file>`. |
+| Compare | the sha256 of the copy on the target; the same binary is left alone ("already up to date"). |
+| Upload | to a temporary name beside the destination, mode 755. |
+| Check | the upload's sha256 must match, and it must run (`--version`) on the target. |
+| Replace | one rename over the old copy. A failed check removes the upload and leaves the target as it was. |
+
+The destination is the profile's `agent_path`, or `--agent-path` for `--to` targets, by default `.local/bin/haulpass` below the home folder. Each target asks for its password once. Not built yet: binaries for other platforms embedded in the release, and the optional systemd user timer for housekeeping.
 
 ## Ground rules
 

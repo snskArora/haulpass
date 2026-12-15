@@ -27,7 +27,7 @@ func newRoot() *cobra.Command {
 		RunE:          func(cmd *cobra.Command, _ []string) error { return runTUI(cmd, "", false) },
 	}
 	root.PersistentFlags().String("config", "", "config file (default: see \"haulpass config path\")")
-	root.AddCommand(agentCmd(), haulCmd(), configCmd(), tuiCmd())
+	root.AddCommand(agentCmd(), haulCmd(), configCmd(), tuiCmd(), customsCmd(), importCmd(), housekeepingCmd(), doctorCmd())
 	return root
 }
 
@@ -39,13 +39,14 @@ func main() {
 }
 
 func agentCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:    "agent",
-		Short:  "Serve one stream on stdin and stdout (started by the client over SSH)",
-		Hidden: true,
-		Args:   cobra.NoArgs,
+	cmd := &cobra.Command{
+		Use:   "agent",
+		Short: "The receiving side: \"agent install\" puts it on a target; bare, it serves one stream (started over SSH)",
+		Args:  cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
 			return agent.Serve(stdio{}, agent.Options{Version: version})
 		},
 	}
+	cmd.AddCommand(installCmd(), adoptCmd(), probeCmd())
+	return cmd
 }

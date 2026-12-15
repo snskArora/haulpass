@@ -38,7 +38,10 @@ type Settings struct {
 	BatchBelow    *string  `toml:"batch_below,omitempty" ask:"Files smaller than this travel in batches, for example 5MiB"`
 	CompressAbove *string  `toml:"compress_above,omitempty" ask:"Files larger than this are tested for compression, for example 64MiB"`
 	NoCompress    []string `toml:"no_compress,omitempty" ask:"File types never tested for compression, comma separated (\"none\" tests every type)"`
+	Limit         *string  `toml:"limit,omitempty" ask:"Bandwidth cap per second, for example 20MiB (empty for none)"`
 	TrashDays     *float64 `toml:"trash_days,omitempty" ask:"Days a replaced file stays in the trash (0 deletes at once)"`
+	VerifyDays    *float64 `toml:"verify_days,omitempty" ask:"Housekeeping verifies the whole library when the last check is older than this many days (0 or empty: never)"`
+	Housekeeping  *string  `toml:"housekeeping,omitempty" ask:"When the housekeeping timer runs, as a systemd calendar time (empty for daily)"`
 	AgentPath     *string  `toml:"agent_path,omitempty" ask:"haulpass binary on the target"`
 	KnownHosts    *string  `toml:"known_hosts,omitempty" ask:"known_hosts file (empty for ~/.ssh/known_hosts)"`
 }
@@ -200,7 +203,7 @@ func (s Settings) Validate() error {
 	if s.Compression != nil && !slices.Contains([]string{"auto", "on", "off"}, *s.Compression) {
 		bad = append(bad, "compression must be auto, on or off")
 	}
-	for key, v := range map[string]*string{"chunk_size": s.ChunkSize, "memory": s.Memory, "min_free": s.MinFree, "batch_below": s.BatchBelow, "compress_above": s.CompressAbove} {
+	for key, v := range map[string]*string{"chunk_size": s.ChunkSize, "memory": s.Memory, "min_free": s.MinFree, "batch_below": s.BatchBelow, "compress_above": s.CompressAbove, "limit": s.Limit} {
 		if v != nil {
 			if _, err := ParseSize(*v); err != nil {
 				bad = append(bad, key+": "+err.Error())
@@ -222,6 +225,12 @@ func (s Settings) Validate() error {
 	}
 	if s.LevelMin != nil && s.LevelMax != nil && *s.LevelMin > *s.LevelMax {
 		bad = append(bad, "level_min is above level_max")
+	}
+	if s.VerifyDays != nil && *s.VerifyDays < 0 {
+		bad = append(bad, "verify_days cannot be negative")
+	}
+	if s.Housekeeping != nil && strings.ContainsAny(*s.Housekeeping, "\n\r") {
+		bad = append(bad, "housekeeping must be one line")
 	}
 	if s.TrashDays != nil && *s.TrashDays < 0 {
 		bad = append(bad, "trash_days cannot be negative")

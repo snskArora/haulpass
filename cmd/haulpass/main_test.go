@@ -24,7 +24,7 @@ func run(t *testing.T, stdin string, args ...string) (stdout, stderr string, err
 func answers(t *testing.T, set map[string]string) string {
 	t.Helper()
 	order := []string{"to", "root", "dest", "hash", "ledger", "streams", "chunk_size", "memory", "min_free", "require_paths",
-		"compression", "level", "level_min", "level_max", "batch_below", "compress_above", "no_compress", "trash_days", "agent_path", "known_hosts"}
+		"compression", "level", "level_min", "level_max", "batch_below", "compress_above", "no_compress", "limit", "trash_days", "verify_days", "housekeeping", "agent_path", "known_hosts"}
 	var b strings.Builder
 	for _, k := range order {
 		b.WriteString(set[k] + "\n")

@@ -4,7 +4,7 @@ File sync with a customs desk. Haul -> verify -> record. No pass, no stamp.
 
 Verified file transfer to servers you own, with a terminal UI: files are hauled to the target, read back from its disk at customs, and only those that pass are stamped into the ledger.
 
-**Status: early.** The transfer core, compression, resume, overwrite with trash, config profiles and the TUI work. Plugins, agent install and the rest of the v1 list are not built yet. [wiki.md](wiki.md) has the full design and says what exists.
+**Status: early.** Hauling, the TUI, verify, import, housekeeping, doctor and agent install work. Plugins and a few extras from the v1 list are not built yet. [CHEATSHEET.md](CHEATSHEET.md) has the commands on one page. [wiki.md](wiki.md) has the full design and says what exists.
 
 ## Why another transfer tool
 
@@ -40,11 +40,11 @@ The server side is the same binary, started over your existing SSH login. There 
 | Area | What |
 |---|---|
 | One-to-many | read and hash once, send to several targets, each verifying on its own |
-| Many-to-one and pull | fetch with verification against the ledger, repair a damaged file from its original |
+| Many-to-one and pull | sources on several different machines hauled into one target in a single run; fetch with verification against the ledger; repair a damaged file from its original |
 | QUIC | optional transport for long, lossy links |
 | Browser GUI | a second front end on the same engine |
 | Branch steering | write to several disks of a pool at once (may be dropped after measuring) |
-| Server to server | direct transfers between two targets |
+| Remote to remote | source and target are two different machines, neither of them the one haulpass runs on; the data travels directly between them |
 
 ## Build and try
 
@@ -54,7 +54,7 @@ go build -o haulpass ./cmd/haulpass
 ./haulpass haul --to user@host --root /srv/library -d "videos/trip" -s ~/trip
 ```
 
-`--to local` targets a folder on the same machine. A remote target needs the Linux binary at `~/.local/bin/haulpass` on it (or `--agent-path`).
+`--to local` targets a folder on the same machine. A remote target needs haulpass on it too: `./haulpass agent install --to user@host` puts it at `~/.local/bin/haulpass` and later upgrades it.
 
 With a profile, the settings live in the config file:
 
@@ -68,6 +68,11 @@ With a profile, the settings live in the config file:
 |---|---|
 | `haulpass` or `haulpass tui` | the full-screen interface: local files left, target right, queue below. `?` lists the keys |
 | `haul` | send, check at customs, stamp. `--dry-run`, `--overwrite`, `--json` |
+| `agent install` (alias `upgrade`) | copy this binary to one or more targets, checked before it replaces the old one |
+| `customs` (alias `verify`) | check the target's files against the ledger; `--scan` lists files the ledger does not know |
+| `import` | stamp files copied another way, after proof against the originals |
+| `housekeeping` | purge old trash and abandoned part files; verify when due |
+| `doctor` | check that a target is ready |
 | `config create`, `update`, `list`, `show`, `use`, `example`, `path` | profiles |
 
 `go test ./...` runs the tests.
@@ -84,6 +89,7 @@ With a profile, the settings live in the config file:
 | ledger | [internal/ledger](internal/ledger/README.md) |
 | config | [internal/config](internal/config/README.md) |
 | TUI | [internal/tui](internal/tui/README.md) |
+| audit: verify, import, housekeeping on the target | [internal/audit](internal/audit/README.md) |
 
 ## Licence
 

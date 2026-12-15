@@ -71,3 +71,12 @@ func resolve(root, rel string) (string, error) {
 func partPath(full string) string {
 	return filepath.Join(filepath.Dir(full), "."+filepath.Base(full)+partSuffix)
 }
+
+// Internal reports whether a name below the root belongs to haulpass and not to the library.
+func Internal(rel string) bool {
+	base := path.Base(rel)
+	return rel == StateDir || strings.HasPrefix(rel, StateDir+"/") || strings.HasSuffix(base, partSuffix) || strings.HasSuffix(base, trashSuffix)
+}
+
+// IsPart reports whether name is a part file left by an unfinished transfer.
+func IsPart(name string) bool { return strings.HasSuffix(name, partSuffix) }

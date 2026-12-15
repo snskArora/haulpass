@@ -99,7 +99,7 @@ func TestSelectAndHaulFilesAndAFolder(t *testing.T) {
 		key(m, string(r))
 	}
 	key(m, "enter")
-	if m.rel != "trips" || !strings.Contains(m.View(), "new folder") {
+	if m.rel != "trips" || !strings.Contains(m.View(), "new folder") || m.where(m.rel) != filepath.Join(root, "trips") || !strings.Contains(m.View(), "/trips ") {
 		t.Fatalf("new folder not opened: rel=%q", m.rel)
 	}
 	key(m, "c")

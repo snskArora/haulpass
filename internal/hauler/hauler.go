@@ -52,6 +52,10 @@ type Options struct {
 	// SkipCompress lists file extensions that are never tested for compression. Nil means DefaultSkip;
 	// an empty list tests every type.
 	SkipCompress []string
+	// Limit caps the bytes put on the wire per second, over all streams together. Zero is no cap.
+	Limit uint64
+	// SameMachine says the target is this machine, so a source can be checked against its own destination.
+	SameMachine bool
 	// Overwrite lets this one transfer replace files whose content differs. Replaced files are kept in the
 	// target's trash for Trash (default 5 days); a negative Trash deletes them at once.
 	Overwrite bool
@@ -219,6 +223,7 @@ type run struct {
 	comp    *compressor
 	kept    atomic.Uint64
 	skip    map[string]bool
+	limit   limiter
 	raw     atomic.Uint64
 	wired   atomic.Uint64
 	emitMu  sync.Mutex
@@ -278,13 +283,23 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	if err != nil {
 		return nil, err
 	}
+	if opt.SameMachine {
+		for _, it := range items {
+			dst := filepath.Join(opt.Root, filepath.FromSlash(it.rel))
+			a, aerr := os.Stat(it.src)
+			b, berr := os.Stat(dst)
+			if aerr == nil && berr == nil && os.SameFile(a, b) {
+				return nil, fmt.Errorf("source and destination are the same file on this machine: %s", dst)
+			}
+		}
+	}
 	id := make([]byte, 12)
 	if _, err := rand.Read(id); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	r := &run{ctx: ctx, cancel: cancel, opt: opt, dialer: dialer, session: hex.EncodeToString(id), emitFn: events, comp: comp, open: map[*conn]struct{}{}, skip: skipSet(opt.SkipCompress)}
+	r := &run{ctx: ctx, cancel: cancel, opt: opt, dialer: dialer, session: hex.EncodeToString(id), emitFn: events, comp: comp, open: map[*conn]struct{}{}, skip: skipSet(opt.SkipCompress), limit: limiter{rate: float64(opt.Limit)}}
 	stop := context.AfterFunc(ctx, r.interrupt)
 	defer stop()
 	for _, w := range warnings {
@@ -631,6 +646,7 @@ func (r *run) withConnTimed(fn func(*conn) error) (wait time.Duration, last erro
 // ship sends one data frame, again when it arrives damaged, and feeds the compression tuner.
 func (r *run) ship(m proto.Message, payload []byte, raw int) (reply proto.Message, err error) {
 	for attempt := 0; attempt < 3; attempt++ {
+		r.limit.wait(r.ctx, len(payload))
 		var wait time.Duration
 		wait, err = r.withConnTimed(func(c *conn) error {
 			var cerr error
@@ -910,4 +926,66 @@ func (r *run) abort(it item) {
 		_, err := c.call(&wire.Abort{Path: it.rel}, nil, nil)
 		return err
 	})
+}
+
+// limiter spaces frames out so the bytes sent per second stay under rate. Frames are whole chunks, so the pace
+// is right on average and coarse within a second.
+type limiter struct {
+	mu   sync.Mutex
+	rate float64
+	next time.Time
+}
+
+func (l *limiter) wait(ctx context.Context, n int) {
+	if l.rate <= 0 || n == 0 {
+		return
+	}
+	l.mu.Lock()
+	now := time.Now()
+	if l.next.Before(now) {
+		l.next = now
+	}
+	pause := l.next.Sub(now)
+	l.next = l.next.Add(time.Duration(float64(n) / l.rate * float64(time.Second)))
+	l.mu.Unlock()
+	if pause > 0 {
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
+		}
+	}
+}
+
+// Original is a local file as a haul would place it on the target, with its hash.
+type Original struct {
+	Src, Rel string
+	Size     uint64
+	Sum      []byte
+}
+
+// Manifest maps sources to their paths below dest, exactly as Haul would, and hashes each file.
+func Manifest(ctx context.Context, sources []string, dest, hash string, each func(Original)) ([]Original, error) {
+	if _, err := hashes.New(hash); err != nil {
+		return nil, err
+	}
+	items, _, err := collect(sources, dest)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Original, 0, len(items))
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sum, err := hashFile(it.src, hash)
+		if err != nil {
+			return nil, err
+		}
+		o := Original{Src: it.src, Rel: it.rel, Size: it.size, Sum: sum}
+		if each != nil {
+			each(o)
+		}
+		out = append(out, o)
+	}
+	return out, nil
 }

@@ -105,6 +105,18 @@ Any setting flag overrides the profile for this run only.`,
 	}
 	f := cmd.Flags()
 	f.StringVar(&profile, "profile", "", "profile to use")
+	settingFlags(cmd)
+	f.StringArrayVarP(&sources, "src", "s", nil, "file or folder to haul; repeat for more")
+	f.BoolVar(&overwrite, "overwrite", false, "let this one transfer replace files whose content differs")
+	f.BoolVar(&acceptNew, "accept-new-host-key", false, "record the key of a host not yet in known_hosts")
+	f.BoolVar(&dryRun, "dry-run", false, "plan and check, send nothing")
+	f.BoolVar(&asJSON, "json", false, "print events as JSON lines")
+	return cmd
+}
+
+// settingFlags gives a command one flag per config key.
+func settingFlags(cmd *cobra.Command) {
+	f := cmd.Flags()
 	for _, field := range config.Fields() {
 		if field.Key == "dest" {
 			f.StringP("dest", "d", "", "folder below the root that the sources are copied into")
@@ -112,12 +124,6 @@ Any setting flag overrides the profile for this run only.`,
 		}
 		f.String(flagName(field.Key), "", field.Question)
 	}
-	f.StringArrayVarP(&sources, "src", "s", nil, "file or folder to haul; repeat for more")
-	f.BoolVar(&overwrite, "overwrite", false, "let this one transfer replace files whose content differs")
-	f.BoolVar(&acceptNew, "accept-new-host-key", false, "record the key of a host not yet in known_hosts")
-	f.BoolVar(&dryRun, "dry-run", false, "plan and check, send nothing")
-	f.BoolVar(&asJSON, "json", false, "print events as JSON lines")
-	return cmd
 }
 
 // settings layers the flags given on the command line over the chosen profile.
@@ -192,6 +198,8 @@ func options(s config.Settings) (hauler.Options, error) {
 		MinFree:      size(s.MinFree),
 		RequirePaths: s.RequirePaths,
 		SkipCompress: s.NoCompress,
+		Limit:        size(s.Limit),
+		SameMachine:  s.To != nil && *s.To == "local",
 		Compression:  text(s.Compression, ""),
 		Level:        number(s.Level),
 		LevelMin:     number(s.LevelMin),
