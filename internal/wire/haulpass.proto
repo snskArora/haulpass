@@ -1,0 +1,157 @@
+syntax = "proto3";
+
+package haulpass.v1;
+
+option go_package = "github.com/snskArora/haulpass/internal/wire";
+
+enum Code {
+  OK = 0;
+  ERROR = 1;
+  BAD_CHECKSUM = 2;
+  HASH_MISMATCH = 3;
+  EXISTS = 4;
+  LOCKED = 5;
+  BAD_PATH = 6;
+}
+
+message Status {
+  Code code = 1;
+  string message = 2;
+}
+
+message Hello {
+  uint32 protocol = 1;
+  string version = 2;
+  string root = 3;
+  string hash = 4;
+  string session = 5;
+  bool control = 6;
+  string ledger = 7;
+  int64 trash_seconds = 8;
+}
+
+message HelloReply {
+  Status status = 1;
+  uint32 protocol = 2;
+  string version = 3;
+}
+
+message FileSpec {
+  string path = 1;
+  uint64 size = 2;
+}
+
+message Preflight {
+  repeated FileSpec files = 1;
+  repeated string require_paths = 2;
+}
+
+message Existing {
+  string path = 1;
+  bool on_disk = 2;
+  bytes ledger_hash = 3;
+  string collides_with = 4;
+  bool has_part = 5;
+}
+
+message PreflightReply {
+  Status status = 1;
+  uint64 free_bytes = 2;
+  repeated string missing_required = 3;
+  repeated Existing existing = 4;
+}
+
+message Chunk {
+  string path = 1;
+  uint64 offset = 2;
+  fixed64 checksum = 3;
+  uint32 flags = 4;
+  uint64 file_size = 5;
+  uint32 raw_len = 6;
+}
+
+message ChunkReply {
+  Status status = 1;
+}
+
+message Inspect {
+  string path = 1;
+  uint64 size = 2;
+  bytes hash = 3;
+  int64 mtime_ns = 4;
+}
+
+message Progress {
+  string path = 1;
+  uint64 bytes = 2;
+}
+
+message InspectReply {
+  Status status = 1;
+  bytes actual_hash = 2;
+  repeated string same_content = 3;
+  bool stamped = 4;
+}
+
+message Stamp {
+  string path = 1;
+  bool overwrite = 2;
+}
+
+message StampReply {
+  Status status = 1;
+  string trashed = 2;
+}
+
+message Abort {
+  string path = 1;
+}
+
+message AbortReply {
+  Status status = 1;
+}
+
+message BatchFile {
+  string path = 1;
+  uint64 size = 2;
+  bytes hash = 3;
+  int64 mtime_ns = 4;
+  bool overwrite = 5;
+}
+
+message Batch {
+  repeated BatchFile files = 1;
+  fixed64 checksum = 2;
+  uint32 flags = 3;
+  uint32 raw_len = 4;
+}
+
+message BatchResult {
+  string path = 1;
+  Status status = 2;
+  repeated string same_content = 3;
+  string trashed = 4;
+}
+
+message BatchReply {
+  Status status = 1;
+  repeated BatchResult results = 2;
+}
+
+message Bye {}
+
+message ByeReply {
+  Status status = 1;
+}
+
+message Have {
+  string path = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+  fixed64 checksum = 4;
+}
+
+message HaveReply {
+  Status status = 1;
+  bool have = 2;
+}

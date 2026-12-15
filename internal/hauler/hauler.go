@@ -1,0 +1,896 @@
+// Package hauler is the sending side: it plans a transfer, sends chunks over several streams, and has the target verify and commit each file.
+package hauler
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/zeebo/xxh3"
+	"golang.org/x/text/unicode/norm"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/snskArora/haulpass/internal/agent"
+	"github.com/snskArora/haulpass/internal/hashes"
+	"github.com/snskArora/haulpass/internal/transport"
+	"github.com/snskArora/haulpass/internal/wire"
+)
+
+type Options struct {
+	Version      string
+	Root         string
+	Dest         string
+	Hash         string
+	Ledger       string
+	Streams      int
+	ChunkSize    int
+	MemoryCap    int64
+	RequirePaths []string
+	MinFree      uint64
+	DryRun       bool
+	// Compression is "auto", "on" or "off". Level is the zstd level for "on" and the starting level for "auto",
+	// which then moves between LevelMin and LevelMax.
+	Compression        string
+	Level              int
+	LevelMin, LevelMax int
+	// BatchBelow: smaller files travel together in batches; negative switches batching off.
+	// TestAbove: files of at least this size are tested for compression.
+	BatchBelow int
+	TestAbove  int64
+	// Overwrite lets this one transfer replace files whose content differs. Replaced files are kept in the
+	// target's trash for Trash (default 5 days); a negative Trash deletes them at once.
+	Overwrite bool
+	Trash     time.Duration
+}
+
+// Defaults fills every unset option.
+func (o *Options) Defaults() {
+	if o.Streams < 1 {
+		o.Streams = 4
+	}
+	if o.ChunkSize < 1 {
+		o.ChunkSize = 16 << 20
+	}
+	if o.MemoryCap < 1 {
+		o.MemoryCap = 1 << 30
+	}
+	if o.Compression == "" {
+		o.Compression = CompressAuto
+	}
+	if o.Level == 0 {
+		o.Level = 3
+	}
+	if o.LevelMin == 0 {
+		o.LevelMin = 2
+	}
+	if o.LevelMax == 0 {
+		o.LevelMax = 12
+	}
+	if o.BatchBelow == 0 {
+		o.BatchBelow = 5 << 20
+	}
+	if o.TestAbove == 0 {
+		o.TestAbove = 64 << 20
+	}
+	if o.Trash == 0 {
+		o.Trash = 5 * 24 * time.Hour
+	}
+}
+
+type Kind string
+
+const (
+	Planned Kind = "planned"
+	Skipped Kind = "skipped"
+	Started Kind = "started"
+	Hauling Kind = "hauling"
+	Customs Kind = "customs"
+	Stamped Kind = "stamped"
+	Note    Kind = "note"
+	Warning Kind = "warning"
+	Failed  Kind = "failed"
+)
+
+type Event struct {
+	Kind    Kind   `json:"kind"`
+	Path    string `json:"path,omitempty"`
+	Bytes   uint64 `json:"bytes,omitempty"`
+	Total   uint64 `json:"total,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type Result struct {
+	Sent    int
+	Skipped int
+	Bytes   uint64
+	// Raw is the file data put on the wire this run, Wire what it weighed after compression.
+	Raw, Wire uint64
+	// Level is the compression effort at the end of the run.
+	Level  string
+	Failed map[string]error
+}
+
+// RemoteError is a refusal reported by the agent, as opposed to a broken connection.
+type RemoteError struct {
+	Code    wire.Code
+	Message string
+}
+
+func (e *RemoteError) Error() string { return e.Message }
+
+func isCode(err error, c wire.Code) bool {
+	var re *RemoteError
+	return errors.As(err, &re) && re.Code == c
+}
+
+type item struct {
+	src     string
+	rel     string
+	size    uint64
+	mtime   time.Time
+	replace bool
+	resume  bool
+}
+
+type conn struct {
+	s       transport.Stream
+	buf     []byte
+	control bool
+}
+
+type statused interface{ GetStatus() *wire.Status }
+
+// as checks that the target answered with the expected kind of message.
+func as[T proto.Message](m proto.Message, err error) (T, error) {
+	var zero T
+	if err != nil {
+		return zero, err
+	}
+	t, ok := m.(T)
+	if !ok {
+		return zero, fmt.Errorf("unexpected reply %T from the target", m)
+	}
+	return t, nil
+}
+
+func (c *conn) call(m proto.Message, payload []byte, progress func(*wire.Progress)) (proto.Message, error) {
+	if err := wire.Write(c.s, m, payload); err != nil {
+		return nil, err
+	}
+	for {
+		r, _, err := wire.Read(c.s, &c.buf)
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		if p, ok := r.(*wire.Progress); ok {
+			if progress != nil {
+				progress(p)
+			}
+			continue
+		}
+		if s, ok := r.(statused); ok {
+			if st := s.GetStatus(); st != nil && st.Code != wire.Code_OK {
+				return r, &RemoteError{Code: st.Code, Message: st.Message}
+			}
+		}
+		return r, nil
+	}
+}
+
+type run struct {
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	opt     Options
+	dialer  transport.Dialer
+	session string
+	pool    chan *conn
+	live    atomic.Int32
+	bufs    chan []byte
+	comp    *compressor
+	kept    atomic.Uint64
+	raw     atomic.Uint64
+	wired   atomic.Uint64
+	emitMu  sync.Mutex
+	emitFn  func(Event)
+	openMu  sync.Mutex
+	open    map[*conn]struct{}
+}
+
+func (r *run) track(c *conn) {
+	r.openMu.Lock()
+	defer r.openMu.Unlock()
+	r.open[c] = struct{}{}
+}
+
+func (r *run) closeConn(c *conn) {
+	r.openMu.Lock()
+	delete(r.open, c)
+	r.openMu.Unlock()
+	c.s.Close()
+}
+
+// interrupt closes every stream so that calls blocked on the network return at once. Part files stay on the
+// target, which is what a later run resumes from.
+func (r *run) interrupt() {
+	r.openMu.Lock()
+	defer r.openMu.Unlock()
+	for c := range r.open {
+		c.s.Close()
+	}
+}
+
+func (r *run) emit(e Event) {
+	if r.emitFn == nil {
+		return
+	}
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+	r.emitFn(e)
+}
+
+// Haul transfers the sources into Dest below Root on the target the dialer reaches.
+func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []string, events func(Event)) (*Result, error) {
+	opt.Defaults()
+	if opt.ChunkSize > wire.MaxPayload {
+		return nil, fmt.Errorf("chunk size above %d bytes", wire.MaxPayload)
+	}
+	comp, err := newCompressor(opt)
+	if err != nil {
+		return nil, err
+	}
+	defer comp.close()
+	if _, err := hashes.New(opt.Hash); err != nil {
+		return nil, err
+	}
+	items, warnings, err := collect(sources, opt.Dest)
+	if err != nil {
+		return nil, err
+	}
+	id := make([]byte, 12)
+	if _, err := rand.Read(id); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	r := &run{ctx: ctx, cancel: cancel, opt: opt, dialer: dialer, session: hex.EncodeToString(id), emitFn: events, comp: comp, open: map[*conn]struct{}{}}
+	stop := context.AfterFunc(ctx, r.interrupt)
+	defer stop()
+	for _, w := range warnings {
+		r.emit(Event{Kind: Warning, Message: w})
+	}
+	res := &Result{Failed: map[string]error{}}
+	if len(items) == 0 {
+		return res, errors.New("nothing to send")
+	}
+
+	control, err := r.dial(true)
+	for _, wait := range []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, time.Second} {
+		if !isCode(err, wire.Code_LOCKED) {
+			break
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		control, err = r.dial(true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.pool = make(chan *conn, opt.Streams)
+	r.pool <- control
+	r.live.Store(1)
+	defer r.closeAll()
+
+	todo, err := r.plan(items, res)
+	if err != nil {
+		return res, err
+	}
+	for _, it := range todo {
+		r.emit(Event{Kind: Planned, Path: it.rel, Total: it.size})
+	}
+	if opt.DryRun || len(todo) == 0 {
+		return res, nil
+	}
+
+	var dialErr error
+	var dmu sync.Mutex
+	var dwg sync.WaitGroup
+	for i := 1; i < opt.Streams; i++ {
+		dwg.Add(1)
+		go func() {
+			defer dwg.Done()
+			c, err := r.dial(false)
+			if err != nil {
+				dmu.Lock()
+				dialErr = err
+				dmu.Unlock()
+				return
+			}
+			r.live.Add(1)
+			r.pool <- c
+		}()
+	}
+	dwg.Wait()
+	if dialErr != nil {
+		r.emit(Event{Kind: Warning, Message: fmt.Sprintf("running on %d of %d streams: %v", r.live.Load(), opt.Streams, dialErr)})
+	}
+
+	per := int64(opt.ChunkSize)
+	if comp != nil {
+		per *= 2
+	}
+	n := int(opt.MemoryCap / per)
+	if n > opt.Streams*2 {
+		n = opt.Streams * 2
+	}
+	if n < 1 {
+		n = 1
+	}
+	r.bufs = make(chan []byte, n)
+	for i := 0; i < n; i++ {
+		r.bufs <- nil
+	}
+
+	var mu sync.Mutex
+	record := func(it item, err error) {
+		if err != nil {
+			// only a refusal by the target makes the part file worthless; after an interruption it is what a later run resumes from
+			var re *RemoteError
+			if ctx.Err() == nil && errors.As(err, &re) {
+				r.abort(it)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			res.Failed[it.rel] = err
+			msg := err.Error()
+			if ctx.Err() != nil {
+				msg = "interrupted; what reached the target is kept for the next run"
+			}
+			r.emit(Event{Kind: Failed, Path: it.rel, Message: msg})
+			return
+		}
+		res.Sent++
+		res.Bytes += it.size
+		r.emit(Event{Kind: Stamped, Path: it.rel, Bytes: it.size, Total: it.size})
+	}
+
+	var wg sync.WaitGroup
+	var small, large []item
+	for _, it := range todo {
+		if opt.BatchBelow > 0 && it.size < uint64(opt.BatchBelow) && it.size <= uint64(opt.ChunkSize) {
+			small = append(small, it)
+		} else {
+			large = append(large, it)
+		}
+	}
+	for len(small) > 0 && ctx.Err() == nil {
+		var size uint64
+		k := 0
+		for k < len(small) && k < maxBatchFiles && size+small[k].size <= uint64(opt.ChunkSize) {
+			size += small[k].size
+			k++
+		}
+		group := small[:k]
+		small = small[k:]
+		buf, err := r.buffer()
+		if err != nil {
+			break
+		}
+		b := r.readBatch(group, buf, record)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { r.bufs <- buf }()
+			r.haulBatch(b, record)
+		}()
+	}
+	finishers := make(chan struct{}, opt.Streams)
+	for _, it := range large {
+		if ctx.Err() != nil {
+			break
+		}
+		r.emit(Event{Kind: Started, Path: it.rel, Total: it.size})
+		sum, err := r.sendChunks(it)
+		if err != nil {
+			record(it, err)
+			continue
+		}
+		finishers <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-finishers }()
+			err := r.inspect(it, sum)
+			if isCode(err, wire.Code_HASH_MISMATCH) {
+				err = r.again(it, err)
+			}
+			record(it, err)
+		}()
+	}
+	wg.Wait()
+	res.Raw, res.Wire, res.Level = r.raw.Load(), r.wired.Load(), r.comp.describe()
+	if kept := r.kept.Load(); kept > 0 {
+		r.emit(Event{Kind: Note, Bytes: kept, Message: fmt.Sprintf("resumed: %d bytes were already on the target from an earlier run", kept)})
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return res, cause
+	}
+	if len(res.Failed) > 0 {
+		return res, fmt.Errorf("%d of %d files failed", len(res.Failed), len(todo))
+	}
+	return res, nil
+}
+
+// again sends a file that failed customs one more time, whole.
+func (r *run) again(it item, why error) error {
+	r.emit(Event{Kind: Warning, Path: it.rel, Message: why.Error() + "; sending it again"})
+	sum, err := r.sendChunks(it)
+	if err != nil {
+		return err
+	}
+	return r.inspect(it, sum)
+}
+
+func (r *run) buffer() ([]byte, error) {
+	start := time.Now()
+	select {
+	case buf := <-r.bufs:
+		if r.comp != nil && r.comp.tuner != nil {
+			r.comp.tuner.readerWaited(time.Since(start))
+		}
+		if buf == nil {
+			buf = make([]byte, r.opt.ChunkSize)
+		}
+		return buf, nil
+	case <-r.ctx.Done():
+		return nil, context.Cause(r.ctx)
+	}
+}
+
+func collect(sources []string, dest string) ([]item, []string, error) {
+	dest = strings.Trim(filepath.ToSlash(dest), "/")
+	var items []item
+	var warnings []string
+	seen := map[string]string{}
+	add := func(src, rel string, fi fs.FileInfo) error {
+		rel = norm.NFC.String(path.Join(dest, filepath.ToSlash(rel)))
+		if err := agent.ValidRel(rel); err != nil {
+			return err
+		}
+		key := strings.ToLower(rel)
+		if other, dup := seen[key]; dup {
+			return fmt.Errorf("%s and %s would land on the same path, or on paths differing only by case (%q)", other, src, rel)
+		}
+		seen[key] = src
+		items = append(items, item{src: src, rel: rel, size: uint64(fi.Size()), mtime: fi.ModTime()})
+		return nil
+	}
+	for _, src := range sources {
+		src = filepath.Clean(src)
+		fi, err := os.Stat(src)
+		if err != nil {
+			return nil, nil, err
+		}
+		base := filepath.Base(src)
+		if !fi.IsDir() {
+			if !fi.Mode().IsRegular() {
+				warnings = append(warnings, src+" is not a regular file; skipped")
+				continue
+			}
+			if err := add(src, base, fi); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		err = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				warnings = append(warnings, p+" is not a regular file; skipped")
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			sub, err := filepath.Rel(src, p)
+			if err != nil {
+				return err
+			}
+			return add(p, filepath.Join(base, sub), fi)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return items, warnings, nil
+}
+
+func (r *run) dial(control bool) (*conn, error) {
+	s, err := r.dialer.Dial(r.ctx)
+	if err != nil {
+		return nil, err
+	}
+	c := &conn{s: s, control: control}
+	hello, err := as[*wire.HelloReply](c.call(&wire.Hello{
+		Protocol:     wire.Protocol,
+		Version:      r.opt.Version,
+		Root:         r.opt.Root,
+		Hash:         r.opt.Hash,
+		Session:      r.session,
+		Control:      control,
+		Ledger:       r.opt.Ledger,
+		TrashSeconds: int64(max(r.opt.Trash, 0) / time.Second),
+	}, nil, nil))
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	if control && hello.Version != r.opt.Version {
+		r.emit(Event{Kind: Warning, Message: fmt.Sprintf("the target runs haulpass %q, this is %q", hello.Version, r.opt.Version)})
+	}
+	r.track(c)
+	return c, nil
+}
+
+func (r *run) closeAll() {
+	for {
+		select {
+		case c := <-r.pool:
+			if r.ctx.Err() == nil {
+				_, _ = c.call(&wire.Bye{}, nil, nil)
+			}
+			r.closeConn(c)
+		default:
+			return
+		}
+	}
+}
+
+// withConn runs fn on a pooled stream. A refusal by the agent is returned as is; a broken stream is replaced and fn tried again.
+func (r *run) withConn(fn func(*conn) error) error {
+	_, err := r.withConnTimed(fn)
+	return err
+}
+
+// withConnTimed also reports how long the first attempt waited for a free stream.
+func (r *run) withConnTimed(fn func(*conn) error) (wait time.Duration, last error) {
+	start := time.Now()
+	for attempt := 0; attempt < 4; attempt++ {
+		if r.ctx.Err() != nil {
+			if last != nil {
+				return wait, last
+			}
+			return wait, context.Cause(r.ctx)
+		}
+		var c *conn
+		select {
+		case c = <-r.pool:
+		case <-r.ctx.Done():
+			if last != nil {
+				return wait, last
+			}
+			return wait, context.Cause(r.ctx)
+		}
+		if attempt == 0 {
+			wait = time.Since(start)
+		}
+		err := fn(c)
+		var re *RemoteError
+		if err == nil || errors.As(err, &re) {
+			r.pool <- c
+			return wait, err
+		}
+		last = err
+		r.closeConn(c)
+		r.replace(err, c.control)
+	}
+	return wait, last
+}
+
+// ship sends one data frame, again when it arrives damaged, and feeds the compression tuner.
+func (r *run) ship(m proto.Message, payload []byte, raw int) (reply proto.Message, err error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		var wait time.Duration
+		wait, err = r.withConnTimed(func(c *conn) error {
+			var cerr error
+			reply, cerr = c.call(m, payload, func(p *wire.Progress) {
+				r.emit(Event{Kind: Customs, Path: p.Path, Bytes: p.Bytes})
+			})
+			return cerr
+		})
+		if r.comp != nil && r.comp.tuner != nil {
+			r.comp.tuner.observe(wait, raw)
+		}
+		if err == nil {
+			r.raw.Add(uint64(raw))
+			r.wired.Add(uint64(len(payload)))
+		}
+		if !isCode(err, wire.Code_BAD_CHECKSUM) {
+			return reply, err
+		}
+	}
+	return reply, err
+}
+
+// replace opens a stream in place of a broken one. The stream that held the root's lock is replaced by one that takes it again.
+func (r *run) replace(cause error, control bool) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	for _, wait := range []time.Duration{200 * time.Millisecond, time.Second, 3 * time.Second} {
+		c, err := r.dial(control)
+		if err == nil {
+			r.pool <- c
+			return
+		}
+		select {
+		case <-time.After(wait):
+		case <-r.ctx.Done():
+			return
+		}
+	}
+	if r.live.Add(-1) == 0 {
+		r.cancel(fmt.Errorf("every connection to the target was lost: %w", cause))
+	}
+}
+
+func (r *run) plan(items []item, res *Result) ([]item, error) {
+	req := &wire.Preflight{RequirePaths: r.opt.RequirePaths}
+	var need uint64
+	for _, it := range items {
+		req.Files = append(req.Files, &wire.FileSpec{Path: it.rel, Size: it.size})
+		need += it.size
+	}
+	var pre *wire.PreflightReply
+	err := r.withConn(func(c *conn) error {
+		var err error
+		pre, err = as[*wire.PreflightReply](c.call(req, nil, nil))
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(pre.MissingRequired) > 0 {
+		return nil, fmt.Errorf("required paths missing on the target: %s", strings.Join(pre.MissingRequired, ", "))
+	}
+	existing := map[string]*wire.Existing{}
+	for _, e := range pre.Existing {
+		existing[e.Path] = e
+	}
+	var todo []item
+	var conflicts []string
+	for _, it := range items {
+		e := existing[it.rel]
+		if e == nil {
+			todo = append(todo, it)
+			continue
+		}
+		it.resume = e.HasPart
+		same := false
+		if e.LedgerHash != nil && e.CollidesWith == "" {
+			sum, err := hashFile(it.src, r.opt.Hash)
+			if err != nil {
+				return nil, err
+			}
+			same = bytes.Equal(sum, e.LedgerHash)
+		}
+		switch {
+		case e.CollidesWith != "":
+			conflicts = append(conflicts, fmt.Sprintf("%s (differs only by case from %s)", it.rel, e.CollidesWith))
+		case same && e.OnDisk:
+			res.Skipped++
+			need -= it.size
+			r.emit(Event{Kind: Skipped, Path: it.rel, Message: "already on the target with the same content"})
+		case same:
+			r.emit(Event{Kind: Note, Path: it.rel, Message: "the ledger lists this file but the target lacks it; sending it again"})
+			todo = append(todo, it)
+		case !e.OnDisk && e.LedgerHash == nil:
+			todo = append(todo, it)
+		case r.opt.Overwrite:
+			it.replace = true
+			todo = append(todo, it)
+		case e.OnDisk && e.LedgerHash != nil:
+			conflicts = append(conflicts, it.rel+" (different content)")
+		case e.OnDisk:
+			conflicts = append(conflicts, it.rel+" (on the target but not in the ledger)")
+		default:
+			conflicts = append(conflicts, it.rel+" (in the ledger but missing from the target)")
+		}
+	}
+	if len(conflicts) > 0 {
+		return nil, fmt.Errorf("refused, the target already has:\n  %s\noverwrite must be enabled for this transfer to replace files", strings.Join(conflicts, "\n  "))
+	}
+	if pre.FreeBytes < need || pre.FreeBytes-need < r.opt.MinFree {
+		return nil, fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", need, pre.FreeBytes, r.opt.MinFree)
+	}
+	return todo, nil
+}
+
+func hashFile(name, algo string) ([]byte, error) {
+	h, err := hashes.New(algo)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if _, err := io.CopyBuffer(h, f, make([]byte, 1<<20)); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
+}
+
+// sendChunks reads the source once, hashing it while its chunks go out, and returns the whole-file hash.
+func (r *run) sendChunks(it item) ([]byte, error) {
+	f, err := os.Open(it.src)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h, _ := hashes.New(r.opt.Hash)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	var sent atomic.Uint64
+	failed := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return firstErr != nil
+	}
+	var state *fileState
+	if r.comp != nil && int64(it.size) >= r.opt.TestAbove {
+		state = &fileState{}
+	}
+	var offset uint64
+	for index := 0; offset < it.size && !failed(); index++ {
+		buf, err := r.buffer()
+		if err != nil {
+			wg.Wait()
+			return nil, err
+		}
+		want := uint64(r.opt.ChunkSize)
+		if rest := it.size - offset; rest < want {
+			want = rest
+		}
+		n, err := io.ReadFull(f, buf[:want])
+		if err != nil {
+			r.bufs <- buf
+			wg.Wait()
+			return nil, fmt.Errorf("%s changed while it was being read: %w", it.src, err)
+		}
+		h.Write(buf[:n])
+		var packed []byte
+		first := state != nil && index == 0
+		if first {
+			var worth bool
+			packed, worth = r.comp.pack(buf[:n])
+			state.note(worth)
+		}
+		wg.Add(1)
+		go func(off uint64, data []byte) {
+			defer wg.Done()
+			defer func() { r.bufs <- buf }()
+			if state != nil && !first && state.try(index) {
+				var worth bool
+				packed, worth = r.comp.pack(data)
+				state.note(worth)
+			}
+			defer r.comp.release(packed)
+			err := r.sendChunk(it, off, data, packed)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			r.emit(Event{Kind: Hauling, Path: it.rel, Bytes: sent.Add(uint64(len(data))), Total: it.size})
+		}(offset, buf[:n])
+		offset += uint64(n)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	var one [1]byte
+	if n, _ := f.Read(one[:]); n != 0 {
+		return nil, fmt.Errorf("%s grew while it was being read", it.src)
+	}
+	if fi, err := f.Stat(); err != nil || !fi.ModTime().Equal(it.mtime) {
+		return nil, fmt.Errorf("%s changed while it was being read", it.src)
+	}
+	return h.Sum(nil), nil
+}
+
+func (r *run) sendChunk(it item, off uint64, data, packed []byte) error {
+	m := &wire.Chunk{Path: it.rel, Offset: off, Checksum: xxh3.Hash(data), FileSize: it.size}
+	if it.resume {
+		var have bool
+		err := r.withConn(func(c *conn) error {
+			reply, err := as[*wire.HaveReply](c.call(&wire.Have{Path: it.rel, Offset: off, Length: uint32(len(data)), Checksum: m.Checksum}, nil, nil))
+			if err == nil {
+				have = reply.Have
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if have {
+			r.kept.Add(uint64(len(data)))
+			return nil
+		}
+	}
+	payload := data
+	if packed != nil {
+		m.Flags, m.RawLen, payload = wire.FlagCompressed, uint32(len(data)), packed
+	}
+	_, err := r.ship(m, payload, len(data))
+	return err
+}
+
+func (r *run) inspect(it item, sum []byte) error {
+	return r.withConn(func(c *conn) error {
+		fr, err := as[*wire.InspectReply](c.call(&wire.Inspect{Path: it.rel, Size: it.size, Hash: sum, MtimeNs: it.mtime.UnixNano()}, nil,
+			func(p *wire.Progress) { r.emit(Event{Kind: Customs, Path: it.rel, Bytes: p.Bytes, Total: it.size}) }))
+		if err != nil {
+			return err
+		}
+		if fr.Stamped {
+			return nil
+		}
+		if len(fr.SameContent) > 0 {
+			r.emit(Event{Kind: Warning, Path: it.rel, Message: "same content already on the target as " + strings.Join(fr.SameContent, ", ")})
+		}
+		sr, err := as[*wire.StampReply](c.call(&wire.Stamp{Path: it.rel, Overwrite: it.replace}, nil, nil))
+		if err == nil {
+			r.replaced(it, sr.Trashed)
+		}
+		return err
+	})
+}
+
+func (r *run) replaced(it item, trashed string) {
+	switch {
+	case !it.replace:
+	case trashed == "":
+		r.emit(Event{Kind: Note, Path: it.rel, Message: "replaced"})
+	default:
+		r.emit(Event{Kind: Note, Path: it.rel, Message: "replaced; the old copy is kept at " + trashed})
+	}
+}
+
+func (r *run) abort(it item) {
+	_ = r.withConn(func(c *conn) error {
+		_, err := c.call(&wire.Abort{Path: it.rel}, nil, nil)
+		return err
+	})
+}

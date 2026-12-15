@@ -32,3 +32,12 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Decision logs (local only)
+decision.md
+pad.md
+
+# Local build tools
+.tools/
+/haulpass
+/dist/

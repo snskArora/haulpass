@@ -1,0 +1,19 @@
+//go:build !linux
+
+package fsx
+
+import (
+	"errors"
+	"math"
+	"os"
+)
+
+func DropCache(f *os.File) {}
+
+func RenameNoReplace(from, to string) error { return linkRename(from, to) }
+
+func FreeBytes(path string) (uint64, error) { return math.MaxUint64, nil }
+
+var ErrLocked = errors.New("locked by another process")
+
+func Lock(f *os.File, wait bool) error { return nil }

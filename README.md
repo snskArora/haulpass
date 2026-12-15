@@ -1,0 +1,88 @@
+# haulpass
+
+File sync with a customs desk. Haul -> verify -> record. No pass, no stamp.
+
+Verified file transfer to servers you own, with a terminal UI: files are hauled to the target, read back from its disk at customs, and only those that pass are stamped into the ledger.
+
+**Status: early.** The transfer core, compression, resume, overwrite with trash and config profiles work from the command line. The TUI, plugins, agent install and the rest of the v1 list are not built yet. [wiki.md](wiki.md) has the full design and says what exists.
+
+## Why another transfer tool
+
+Fast parallel copiers exist (mscp, rclone, qcp). What they leave to you is everything after the copy: proving the bytes on the far disk match the original, remembering that proof, refusing to overwrite, and telling the application that new files arrived. haulpass does the whole sequence:
+
+1. Check the target before a byte moves (required paths, free space, conflicts, duplicates).
+2. Send over several SSH connections at once, large files in chunks, with resume.
+3. Read every file back from the target's disk and compare it with the hash of the original.
+4. Only then move it into place and record it in a ledger.
+5. Run hooks (for example a media server library scan).
+
+The server side is the same binary, started over your existing SSH login. There is no daemon and no open port.
+
+## v1
+
+| Area | What |
+|---|---|
+| Transfer | parallel SSH connections (password or key), chunked large files, resume per chunk, auto-reconnect, bandwidth limit, path probe that sets the stream count |
+| Integrity | one read of the source, read-back verify on the target after dropping the page cache, write-once ledger, choice of sha256 (default), xxh3-128 or BLAKE3 per profile |
+| Compression | zstd, in memory only (no temporary files), tested per large file, small files batched and compressed together, automatic off on fast links |
+| Safety | conflicts refused, one-shot overwrite switch, trash with retention (default 5 days), warning when the same content already exists elsewhere |
+| TUI | multi-select file picker, remote browser, queue, dry run, live progress, profile switcher, session-only setting changes |
+| Files added another way | on-demand scan for untracked and missing files, import after proof against the original |
+| `verify` | checks every file against the ledger, on demand; a schedule can be enabled per profile |
+| Agent | embedded in the client, installed over SSH to one or many targets, optional systemd user timer for housekeeping (trash purge, scheduled verify when enabled) |
+| Config | one file, several profiles over a shared base, interactive `config create` and `config update` |
+| Plugins | in-tree (mergerfs, Jellyfin, btrfs, ledger formats), compile-time Go packages, run-time `.so` on Linux and macOS, plus declarative hooks |
+| Extras | `doctor`, headless mode with machine-readable events, transfer receipts, metrics for node-exporter, optional `ffprobe` check of sources |
+| Releases | Linux, macOS and Windows binaries |
+
+## v2
+
+| Area | What |
+|---|---|
+| One-to-many | read and hash once, send to several targets, each verifying on its own |
+| Many-to-one and pull | fetch with verification against the ledger, repair a damaged file from its original |
+| QUIC | optional transport for long, lossy links |
+| Browser GUI | a second front end on the same engine |
+| Branch steering | write to several disks of a pool at once (may be dropped after measuring) |
+| Server to server | direct transfers between two targets |
+
+## Build and try
+
+```bash
+go build -o haulpass ./cmd/haulpass
+./haulpass haul --to local --root /srv/library --dest "videos/trip" ~/trip
+./haulpass haul --to user@host --root /srv/library --dest "videos/trip" ~/trip
+```
+
+`--to local` targets a folder on the same machine. A remote target needs the Linux binary at `~/.local/bin/haulpass` on it (or `--agent-path`).
+
+With a profile, the settings live in the config file:
+
+```bash
+./haulpass config create library   # asks for target, root, hash and the rest
+./haulpass haul ~/trip             # uses the default profile
+./haulpass haul --profile library --dest "videos/other" ~/trip
+```
+
+| Command | What |
+|---|---|
+| `haul` | send, check at customs, stamp. `--dry-run`, `--overwrite`, `--json` |
+| `config create`, `update`, `list`, `show`, `use`, `example`, `path` | profiles |
+
+`go test ./...` runs the tests.
+
+## Code
+
+| Package | README |
+|---|---|
+| protocol | [internal/wire](internal/wire/README.md) |
+| hauler: the sending side | [internal/hauler](internal/hauler/README.md) |
+| customs: the read-back check | [internal/customs](internal/customs/README.md) |
+| agent: the receiving side | [internal/agent](internal/agent/README.md) |
+| streams | [internal/transport](internal/transport/README.md) |
+| ledger | [internal/ledger](internal/ledger/README.md) |
+| config | [internal/config](internal/config/README.md) |
+
+## Licence
+
+MPL-2.0. Plugins in their own packages may carry any licence.
