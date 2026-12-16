@@ -161,3 +161,36 @@ func TestStalePartWithWrongBytesIsNotTrusted(t *testing.T) {
 	}
 	checkTarget(t, root, "sha256", content)
 }
+
+func TestRepairReplacesDamagedFilesSmallAndLarge(t *testing.T) {
+	src, content := makeTree(t)
+	root := t.TempDir()
+	opt := options(root, "sha256")
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// flip one byte in a batched file and in a chunked one, sizes unchanged
+	for _, name := range []string{"tiny.txt", "sub/big.bin"} {
+		p := filepath.Join(root, "videos", "trip", filepath.FromSlash(name))
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[0] ^= 0xff
+		os.WriteFile(p, b, 0o644)
+	}
+	res, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err != nil || res.Sent != 0 {
+		t.Fatalf("a plain rerun should trust the ledger: %+v %v", res, err)
+	}
+	opt.Repair = true
+	res, err = hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err != nil || res.Sent != 2 || res.Skipped != len(content)-2 {
+		t.Fatalf("repair: %+v %v", res, err)
+	}
+	checkTarget(t, root, "sha256", content)
+	res, err = hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err != nil || res.Sent != 0 {
+		t.Fatalf("repair of a healthy library sent files: %+v %v", res, err)
+	}
+}

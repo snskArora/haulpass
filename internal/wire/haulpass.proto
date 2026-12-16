@@ -173,3 +173,14 @@ message ListReply {
   Status status = 1;
   repeated ListEntry entries = 2;
 }
+
+// Check asks whether the file on the target's disk still has this hash. It is read back in full.
+message Check {
+  string path = 1;
+  bytes hash = 2;
+}
+
+message CheckReply {
+  Status status = 1;
+  bool same = 2;
+}

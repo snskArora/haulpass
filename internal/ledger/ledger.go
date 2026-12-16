@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -22,9 +23,38 @@ type Ledger struct {
 	byHash map[string][]string
 	size   int64
 	info   os.FileInfo
+	// stale counts lines that a later line for the same path has replaced
+	stale int
 }
 
 func DefaultName(algo string) string { return ".manifest." + algo }
+
+// Other returns the name of a ledger in root kept under another name, when the one asked for does not exist.
+// It is the sign of a profile whose hash was changed without migrating the ledger.
+func Other(root, name string) string {
+	if _, err := os.Lstat(filepath.Join(root, name)); err == nil {
+		return ""
+	}
+	found, _ := filepath.Glob(filepath.Join(root, ".manifest.*"))
+	for _, p := range found {
+		base := filepath.Base(p)
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && !strings.HasSuffix(base, ".tmp") {
+			return base
+		}
+	}
+	return ""
+}
+
+// Mismatch is the refusal for a root whose ledger is not the one the settings name.
+func Mismatch(want, have string) error {
+	const prefix = ".manifest."
+	if strings.HasPrefix(have, prefix) && strings.HasPrefix(want, prefix) {
+		is, asked := have[len(prefix):], want[len(prefix):]
+		return fmt.Errorf("this root's ledger uses %s (%s), but the settings say %s. Set hash = %q in the profile, or pass --hash %s. (To move the root to %s instead: \"haulpass ledger migrate --hash %s --new-hash %s\")",
+			is, have, asked, is, is, asked, is, asked)
+	}
+	return fmt.Errorf("the settings name the ledger %s, but this root's ledger is %s: set ledger (or hash) to match it, or move it over with \"haulpass ledger migrate\"", want, have)
+}
 
 // Open loads the ledger at path. A missing file is an empty ledger. lockPath is the file writers lock; it is
 // separate from the ledger because Replace swaps the ledger file itself.
@@ -36,7 +66,7 @@ func Open(path, lockPath string) (*Ledger, error) {
 func (l *Ledger) load() error {
 	l.byPath = map[string]string{}
 	l.byHash = map[string][]string{}
-	l.size, l.info = 0, nil
+	l.size, l.info, l.stale = 0, nil, 0
 	return l.read()
 }
 
@@ -67,6 +97,7 @@ func (l *Ledger) read() error {
 		}
 		if old, dup := l.byPath[rel]; dup {
 			l.byHash[old] = remove(l.byHash[old], rel)
+			l.stale++
 		}
 		l.byPath[rel] = sum
 		l.byHash[sum] = append(l.byHash[sum], rel)
@@ -178,29 +209,73 @@ func (l *Ledger) AppendMany(entries []Entry) error {
 		b.WriteString(line(e.Path, e.Sum))
 	}
 	return l.locked(func() error {
-		f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+		f, err := os.OpenFile(l.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		if _, err := f.WriteString(b.String()); err != nil {
+		text := b.String()
+		// a line cut short by a crash must not swallow the one written after it
+		if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+			last := make([]byte, 1)
+			if _, err := f.ReadAt(last, fi.Size()-1); err == nil && last[0] != '\n' {
+				text = "\n" + text
+			}
+		}
+		if _, err := f.WriteString(text); err != nil {
 			return err
 		}
 		return f.Sync()
 	})
 }
 
-// Replace records one file and drops every earlier line for the same path, by writing a new ledger and renaming it into place.
+// Replace records new content for a path that already has a line. The new line is appended and wins from then
+// on; the old one stays in the file until Compact drops it. Rewriting the whole ledger for every replaced file
+// would cost its full size each time.
 func (l *Ledger) Replace(rel string, sum []byte) error {
-	return l.rewrite(rel, line(rel, sum))
+	return l.Append(rel, sum)
+}
+
+// Compact drops every line that a later line for the same path has replaced, by writing a new ledger and
+// renaming it into place. It does nothing when there is no such line.
+func (l *Ledger) Compact() error {
+	return l.locked(func() error {
+		if err := l.load(); err != nil || l.stale == 0 {
+			return err
+		}
+		old, err := os.ReadFile(l.path)
+		if err != nil {
+			return err
+		}
+		lines := strings.SplitAfter(string(old), "\n")
+		last := map[string]int{}
+		for i, ln := range lines {
+			if _, r, ok := parse(strings.TrimRight(ln, "\n")); ok {
+				last[r] = i
+			}
+		}
+		var b strings.Builder
+		for i, ln := range lines {
+			if _, r, ok := parse(strings.TrimRight(ln, "\n")); ok && last[r] != i {
+				continue
+			}
+			b.WriteString(ln)
+		}
+		return l.swap(b.String())
+	})
 }
 
 // Remove drops every line for the path.
 func (l *Ledger) Remove(rel string) error {
-	return l.rewrite(rel, "")
+	return l.RemoveMany([]string{rel})
 }
 
-func (l *Ledger) rewrite(rel, add string) error {
+// RemoveMany drops every line for the paths, with one rewrite of the ledger.
+func (l *Ledger) RemoveMany(rels []string) error {
+	drop := make(map[string]bool, len(rels))
+	for _, r := range rels {
+		drop[r] = true
+	}
 	return l.locked(func() error {
 		old, err := os.ReadFile(l.path)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -208,34 +283,35 @@ func (l *Ledger) rewrite(rel, add string) error {
 		}
 		var b strings.Builder
 		for _, ln := range strings.SplitAfter(string(old), "\n") {
-			if _, r, ok := parse(strings.TrimRight(ln, "\n")); ok && r == rel {
+			if _, r, ok := parse(strings.TrimRight(ln, "\n")); ok && drop[r] {
 				continue
 			}
 			b.WriteString(ln)
 		}
-		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
-			b.WriteByte('\n')
-		}
-		b.WriteString(add)
-		tmp := l.path + ".tmp"
-		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-		if err != nil {
-			return err
-		}
-		_, err = f.WriteString(b.String())
-		if err == nil {
-			err = f.Sync()
-		}
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err == nil {
-			err = os.Rename(tmp, l.path)
-		}
-		if err != nil {
-			os.Remove(tmp)
-			return err
-		}
-		return fsx.SyncDir(filepath.Dir(l.path))
+		return l.swap(b.String())
 	})
+}
+
+// swap replaces the ledger file with content, through a synced temporary file. The caller holds the lock.
+func (l *Ledger) swap(content string) error {
+	tmp := l.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(content)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, l.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return fsx.SyncDir(filepath.Dir(l.path))
 }

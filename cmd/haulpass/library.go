@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +22,7 @@ import (
 )
 
 func library(s config.Settings) audit.Library {
-	return audit.Library{Root: *s.Root, Hash: text(s.Hash, "sha256"), Ledger: text(s.Ledger, "")}
+	return audit.Library{Root: *s.Root, Hash: text(s.Hash, "sha256"), Ledger: text(s.Ledger, ""), Docks: s.Scan.Docks, Embargos: s.Scan.Embargos}
 }
 
 // libraryArgs are the flags that make a haulpass on the target work on the same library, in place.
@@ -101,7 +100,7 @@ type reporter struct {
 
 func newReporter(cmd *cobra.Command, asJSON bool, verb string) *reporter {
 	r := &reporter{out: cmd.OutOrStdout(), errOut: cmd.ErrOrStderr(), asJSON: asJSON, verb: verb}
-	if f, ok := r.errOut.(*os.File); ok {
+	if f, ok := fileOf(r.errOut); ok {
 		r.live = term.IsTerminal(int(f.Fd()))
 	}
 	return r
@@ -121,7 +120,11 @@ func (r *reporter) emit(e audit.Event) {
 	switch e.Kind {
 	case audit.Progress:
 		if r.live {
-			fmt.Fprintf(r.errOut, "\r\033[K%s  %d/%d files  %s  %s", r.verb, e.Done, e.Total, human(e.Bytes), e.Path)
+			rate := ""
+			if e.Rate > 0 {
+				rate = "  " + human(e.Rate) + "/s"
+			}
+			fmt.Fprintf(r.errOut, "\r\033[K%s  %d/%d files  %s%s  %s", r.verb, e.Done, e.Total, human(e.Bytes), rate, e.Path)
 		}
 	case audit.Summary, audit.Known:
 	default:
@@ -149,18 +152,23 @@ func customsCmd() *cobra.Command {
 	var (
 		profile, sub            string
 		scan, asJSON, acceptNew bool
+		jobs                    int
 	)
 	cmd := &cobra.Command{
 		Use:     "customs [--profile name | --to user@host --root /path] [--scan] [--path folder]",
 		Aliases: []string{"verify"},
 		Short:   "Check every file on the target against the ledger; with --scan also list files the ledger does not know",
 		Long: `Check every file on the target against the ledger. The check runs on the target: each file is read back from
-the disk and hashed there, and only the findings travel. Nothing is changed.
+the disk and hashed there, several files at a time (--jobs), and only the findings travel. Nothing is changed.
 
   missing     the ledger lists it, the disk does not have it
   mismatch    the content is no longer what was stamped
   unreadable  it could not be read
-  untracked   (with --scan) on the disk, not in the ledger; "haulpass import" can adopt it after proof`,
+  untracked   (with --scan) on the disk, not in the ledger; "haulpass import" can adopt it after proof
+
+The profile's [scan] section narrows the walk for untracked files: "docks" are the only folders walked (empty:
+the whole root) and "embargos" are files and folders left out (empty: none). --path overrides the docks; the
+embargos still apply. The ledger check itself always covers every stamped file (or those below --path).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := settings(cmd, profile)
@@ -170,12 +178,20 @@ the disk and hashed there, and only the findings travel. Nothing is changed.
 			rep := newReporter(cmd, asJSON, "customs")
 			start := time.Now()
 			if *s.To == "local" {
-				_, err = library(s).Verify(sub, scan, rep.emit)
+				lib := library(s)
+				lib.Jobs = jobs
+				_, err = lib.Verify(sub, scan, rep.emit)
 			} else {
 				args := append([]string{"customs"}, libraryArgs(s)...)
-				args = append(args, "--json")
+				args = append(args, "--json", "--jobs", strconv.Itoa(jobs))
 				if scan {
 					args = append(args, "--scan")
+					if len(s.Scan.Docks) > 0 {
+						args = append(args, "--scan-docks", config.JoinList(s.Scan.Docks))
+					}
+					if len(s.Scan.Embargos) > 0 {
+						args = append(args, "--scan-embargos", config.JoinList(s.Scan.Embargos))
+					}
 				}
 				if sub != "" {
 					args = append(args, "--path", sub)
@@ -187,9 +203,17 @@ the disk and hashed there, and only the findings travel. Nothing is changed.
 				return err
 			}
 			if !asJSON {
-				fmt.Fprintf(rep.errOut, "%d files checked, %s, %d problems, in %s\n", rep.summary.Done, human(rep.summary.Bytes), rep.bad, time.Since(start).Round(time.Millisecond))
+				took := time.Since(start)
+				speed := ""
+				if took > time.Second {
+					speed = fmt.Sprintf(" (%s/s)", human(uint64(float64(rep.summary.Bytes)/took.Seconds())))
+				}
+				fmt.Fprintf(rep.errOut, "%d files checked, %s, %d problems, in %s%s\n", rep.summary.Done, human(rep.summary.Bytes), rep.bad, took.Round(time.Millisecond), speed)
 			}
 			if rep.bad > 0 {
+				if !asJSON {
+					fmt.Fprintln(rep.errOut, "missing or mismatch: \"haulpass haul --repair -d <folder> -s <originals>\" replaces them; untracked: \"haulpass import\" adopts them")
+				}
 				return fmt.Errorf("%d problems found", rep.bad)
 			}
 			return nil
@@ -200,6 +224,7 @@ the disk and hashed there, and only the findings travel. Nothing is changed.
 	settingFlags(cmd)
 	f.BoolVar(&scan, "scan", false, "also walk the library for files the ledger does not know")
 	f.StringVar(&sub, "path", "", "check only this folder below the root")
+	f.IntVar(&jobs, "jobs", 0, "files read at the same time on the target (0: one per processor there, 16 at most)")
 	f.BoolVar(&asJSON, "json", false, "print events as JSON lines")
 	f.BoolVar(&acceptNew, "accept-new-host-key", false, "record the key of a host not yet in known_hosts")
 	return cmd

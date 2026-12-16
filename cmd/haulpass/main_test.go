@@ -24,7 +24,7 @@ func run(t *testing.T, stdin string, args ...string) (stdout, stderr string, err
 func answers(t *testing.T, set map[string]string) string {
 	t.Helper()
 	order := []string{"to", "root", "dest", "hash", "ledger", "streams", "chunk_size", "memory", "min_free", "require_paths",
-		"compression", "level", "level_min", "level_max", "batch_below", "compress_above", "no_compress", "limit", "trash_days", "verify_days", "housekeeping", "agent_path", "known_hosts"}
+		"compression", "level", "level_min", "level_max", "batch_below", "compress_above", "no_compress", "limit", "trash_days", "verify_days", "housekeeping", "plugins", "after_haul", "agent_path", "known_hosts", "scan.docks", "scan.embargos"}
 	var b strings.Builder
 	for _, k := range order {
 		b.WriteString(set[k] + "\n")
@@ -63,11 +63,9 @@ func TestCreateProfileThenHaulWithIt(t *testing.T) {
 		t.Fatal("the profile's hash was not used:", err)
 	}
 
-	if _, _, err := run(t, "", "--config", cfg, "haul", "-d", "other", "--hash", "sha256", "-s", src); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "other", "a.txt")); err != nil {
-		t.Fatal("a flag did not override the profile:", err)
+	// a flag overrides the profile; a second hash on a root that already has a ledger is refused
+	if _, _, err := run(t, "", "--config", cfg, "haul", "-d", "other", "--hash", "sha256", "-s", src); err == nil || !strings.Contains(err.Error(), ".manifest.xxh3-128") {
+		t.Fatal("a flag did not override the profile, or a second ledger was started:", err)
 	}
 
 	in = answers(t, map[string]string{"dest": "changed", "streams": "-"})

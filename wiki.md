@@ -10,10 +10,12 @@ Built and tested (2026-12-14), all from the command line:
 |---|---|
 | `haulpass`, `haulpass tui` | the TUI: two panes (local, target), multi-select, new target folders, a queue of hauls, overall and per-file progress, conflict prompt, profile switcher, session-only settings, mouse. See [The TUI](#the-tui). |
 | `haulpass agent install` (alias `upgrade`) | puts this binary on one or more targets over SSH and replaces an older copy; see [Agent](#agent) |
+| Plugins | `after_haul` hook, compile-time plugins, run-time `.so` plugins; a Jellyfin library refresh exists as a `.so` in another repository. `haulpass plugin list`, `haulpass plugin build`. See [Plugins](#plugins). |
 | `haulpass customs` (alias `verify`) | reads every ledger file back on the target and compares hashes; `--scan` adds files the ledger does not know; `--path` narrows it |
 | `haulpass import` | stamps files that reached the target another way, each proven equal to its original |
 | `haulpass housekeeping` | trash purge, stale part files, verify when due; `agent install --timer` schedules it on the target |
 | `haulpass doctor` | connection, agent version, root, required paths, free space, ledger, last verify |
+| `haulpass haul --repair` | the target reads back files it already has and replaces any that no longer match the original |
 | `haulpass haul` (alias `send`) | plan, preflight (required paths, free space, conflicts, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp |
 | Hashes | sha256, xxh3-128, BLAKE3, each checked against its reference answer |
 | Targets | SSH with a password asked once, or `local` for a folder on the same machine |
@@ -27,7 +29,7 @@ Built and tested (2026-12-14), all from the command line:
 | Output | a progress bar over the whole haul by bytes with `(x/y files) (a/b size)`, rate and ETA; a closing line with bytes sent, bytes on the wire and the compression effort; `--dry-run`; `--json` with a closing summary line |
 | Locking | one transfer per root at a time |
 
-Not built yet: plugins and hooks (mergerfs, Jellyfin, btrfs, ledger formats), the path probe that sets the stream count, transfer receipts, metrics for node-exporter, the `ffprobe` check of sources, SSH key login, and agent builds for other platforms embedded in the release.
+Not built yet: the plugins that run on the target (mergerfs, btrfs) and ledger formats, the path probe that sets the stream count, transfer receipts, metrics for node-exporter, the `ffprobe` check of sources, SSH key login, and agent builds for other platforms embedded in the release.
 
 Known limits of what exists:
 
@@ -114,7 +116,7 @@ Modes: `auto`, `on`, `off`. Transfer buffers are capped at 1 GiB by default (`me
 | xxh3-128 | fastest; detects accidental damage, not deliberate tampering |
 | BLAKE3 | fast and cryptographic |
 
-The hash is chosen per profile and recorded with each entry. A sidecar file beside the ledger records provenance: when a file was added, its size, and how it was verified. `haulpass ledger migrate` moves a ledger to another hash by checking each file against its old hash first.
+The hash is chosen per profile and recorded with each entry. A file that is replaced gets a new ledger line appended, and the later line wins; the replaced lines are dropped in one pass when the haul ends (or by the next housekeeping, if it ended badly), so until then `sha256sum -c` would complain about them. A root has one ledger. When the settings name a hash whose ledger is not there but another ledger is, haulpass refuses to haul, verify or import and says so, so a changed `hash` cannot quietly start a second, empty ledger. [`haulpass ledger migrate`](#changing-the-hash) moves a ledger to another hash. Planned: a sidecar file with provenance (when a file was added, its size, how it was verified).
 
 ### Deduplication and overwrite
 
@@ -174,6 +176,7 @@ Adding a reference or changing the default edits only that line, so comments in 
 | `min_free`, `require_paths` | preflight checks |
 | `compression`, `level`, `level_min`, `level_max`, `batch_below`, `compress_above`, `no_compress` | compression |
 | `limit` | bandwidth cap per second over all streams, for example `20MiB` |
+| `plugins`, `after_haul`, `[profile.<name>.plugin.<plugin>]` | plugins to run, a command to run after a haul, and each plugin's own settings |
 | `verify_days`, `housekeeping` | scheduled verify (off unless set) and when the timer runs (systemd calendar time, default `daily`) |
 | `trash_days` | retention of replaced files |
 | `agent_path`, `known_hosts` | SSH details |
@@ -184,14 +187,49 @@ These run on the target, where the files are. For an SSH target the client start
 
 | Command | What it does |
 |---|---|
-| `haulpass customs` | for every file in the ledger: drop it from the page cache, read it back from the disk, hash, compare. Findings: `missing`, `mismatch`, `unreadable`. Exit status is non-zero when anything is found. Changes nothing. |
-| `haulpass customs --scan` | also walks the library and reports `untracked`: files on the disk that the ledger does not list. |
-| `haulpass import -d <folder> -s <originals>` | for files that arrived another way. Each original is hashed here; the copy at the matching path on the target is read back and hashed there; an equal copy gets its ledger line. A different or missing copy is refused. A file with no original cannot be imported. |
+| `haulpass customs` | for every file in the ledger: drop it from the page cache, read it back from the disk, hash, compare. Several files are read at a time: one worker per processor on the target, 16 at most, or `--jobs <n>`. The progress line and the closing summary show the read rate. Findings: `missing`, `mismatch`, `unreadable`. Exit status is non-zero when anything is found. Changes nothing. |
+| `haulpass customs --scan` | also walks the library, several folders at a time, and reports `untracked`: files on the disk that the ledger does not list. The profile's [`scan` section](#the-scan-section) narrows the walk. |
+| `haulpass import -d <folder> -s <originals>` | for files that arrived another way. Each original is hashed here; the copy at the matching path on the target is read back and hashed there; an equal copy gets its ledger line. Both sides work on several files at a time. A different or missing copy is refused. A file with no original cannot be imported. |
 | `haulpass housekeeping` | deletes trash older than `trash_days`, deletes part files untouched for `--part-days` (default 7), and runs a whole-library verify when `verify_days` is set and the last one is older. Does nothing while a transfer holds the root. |
 | `haulpass agent install --profile <name> --timer` | writes a systemd user service and timer on the target (`haulpass-<name>.timer`, no root needed) that run housekeeping on the `housekeeping` schedule. Without `loginctl enable-linger` on the target it only runs while that user is logged in; the command says so. |
 | `haulpass doctor` | checks settings, SSH login, agent version, root, required paths, free space against `min_free`, the ledger and the last verify. |
 
-A damaged or missing file is repaired by hauling its original again with `--overwrite`.
+### The scan section
+
+```toml
+[profile.lab.scan]                      # in a profile's own file: [scan]
+docks = ["films", "shows"]
+embargos = [".Trash-1000", "*.nfo", "shows/tmp"]
+```
+
+| Key | Meaning | Empty |
+|---|---|---|
+| `docks` | the only folders below the root that `customs --scan` walks for untracked files | the whole root is walked |
+| `embargos` | files and folders left out of the walk. An entry with a `/` is a path below the root; one without is a file or folder name at any depth. Both may use `*` and `?`. An embargoed folder is not entered. | nothing is left out |
+
+An embargo wins over a dock. `--path` overrides the docks for one run; the embargos still apply. `--scan-docks` and `--scan-embargos` replace the profile's lists for one run; on the command line the items are separated by commas, and a comma inside a name is written `\,`. Only the walk for untracked files is narrowed: the ledger check, `import` and `ledger migrate` are not.
+
+### Changing the hash
+
+```bash
+haulpass ledger migrate --new-hash xxh3-128      # the profile still names the old hash
+```
+
+It runs on the target and reads every stamped file once, hashing it with the old and the new hash in the same pass. A file enters the new ledger only when its old hash still matches.
+
+| Point | Behaviour |
+|---|---|
+| A file that is missing, unreadable or no longer matches | reported and left out of the new ledger; the rest is migrated and the command exits non-zero. Haul the original again with `--overwrite` afterwards to stamp it. |
+| Where it runs | on an SSH target, as a job of its own on the target. The command starts it and follows its progress. A dropped connection or a stopped command does not stop the job. |
+| Following and stopping | the same command again follows a running job, or shows how a finished one went. `--stop` stops it, also in the middle of a large file; what it finished is kept. |
+| Hauls meanwhile | refused, with a message that names the migration: it holds the root's lock. The lock is held by the job's process, so it is released the moment the job ends, however it ends. It refuses to start while a haul is running. |
+| Stopped or crashed | start it again; entries already in the new ledger are not read again. New entries are saved every 2 seconds. A file that a haul replaced between the two runs is read again, and an entry the old ledger no longer has is dropped. |
+| Files left out | also listed in `.haulpass/migrate-left-out.<new hash>.txt` in the root, written anew by every run. |
+| The old ledger | moved to `.haulpass/manifest.<old hash>.<date>` in the root when every entry was looked at. Nothing is deleted. |
+| Afterwards | set `hash` in the profile to the new one; the command prints the line. Until then haulpass refuses the root. |
+| Time | one read of every stamped file. Files are read and hashed several at a time: one worker per processor on the target, 16 at most, or `--jobs <n>`. It also counts as a whole-library verify. |
+
+A damaged or missing file is repaired with `haulpass haul --repair -d <folder> -s <originals>`: the target reads back every file it already has, and any that no longer matches its original is replaced (the damaged copy goes to the trash). A plain rerun does not do this: it trusts the ledger and skips what is listed there. Before any haul the sources that the target already lists are read and hashed here, so a file is only skipped when its content is proven equal. This can take long when much of the selection is already on the target: a note says how many files and bytes are read, and a `comparing with the target` line shows files, bytes and rate until the plan is known. Several files are read at a time, but only one when the sources are on a spinning disk, where parallel reads slow each other down. Cancelling stops it at once. For a repair the target reads its copies back over all streams at once.
 
 ## The TUI
 
@@ -201,31 +239,71 @@ A damaged or missing file is repaired by hauling its original again with `--over
 |---|---|
 | Left pane | local files. `space` selects files and folders, `a` all or none, `.` shows dot files. The selection survives moving between folders. |
 | Right pane | the target below the root, read over a read-only stream that takes no lock. `+` marks a file stamped in the ledger, `?` one on the target that the ledger does not know. `n` names a new folder; it is created by the first haul into it. |
-| `c` or `F5` | queues the selection into the folder open on the right. The selected files travel as one haul. Each selected folder is a haul of its own into a folder of the same name, as a file manager would copy it. |
+| `c` or `F5` | queues the selection into the folder open on the right. Everything selected travels as one haul, so plugins run once for it. A selected file lands in the open folder; a selected folder lands there as a folder of the same name, as a file manager would copy it. |
 | Queue | hauls run one after another; more can be added while one runs. `x` cancels the running one and keeps what reached the target. |
-| Bottom panel | the overall bar by bytes with `(x/y files) (a/b size)`, rate and ETA, up to three files in flight with their phase (hauling or customs), and the log. |
+| Bottom panel | the overall bar by bytes with `(x/y files) (a/b size)`, rate and ETA, up to three files in flight with their phase (hauling or customs), and the log. Long log lines wrap; `[` and `]` or the mouse wheel over the panel scroll it back and forward. The panel is 14 rows high on a terminal of 34 rows or more, 10 below that. Every log line also goes to the [log file](#the-log-file). |
 | Conflict | a refused haul opens a prompt listing the files. `y` enables overwrite for that one haul; the next haul is refused again. |
 | `p` | switches profile (not while a haul runs). |
 | `e` | settings for this session: every config key can be changed, checked before it is accepted, and forgotten when haulpass exits. The config file is not touched. |
 | Password | asked once per target on connecting, kept in memory until haulpass exits, never written. The headless `haul` keeps it for one run only. |
-| Mouse | click focuses a pane and picks a row; the wheel scrolls. |
+| Mouse | click focuses a pane and picks a row; the wheel scrolls the pane or the log under it. `m` releases the mouse to the terminal so text can be selected and copied the usual way; `m` again takes it back. (Most terminals also select with Shift held while dragging, without `m`.) |
 
 Keys: `tab` switches pane, arrows or `hjkl` move, `enter` opens, `backspace` goes up, `r` rereads, `?` shows help, `q` quits.
 
 ## Plugins
 
-All extension goes through Go interfaces defined in this repo. Extension points: filesystem driver, preflight checks, lifecycle events, ledger format, transport, import verification.
+Extension goes through the Go interfaces in the public [`plugin`](plugin/README.md) package.
 
-| Kind | How | Platforms |
-|---|---|---|
-| In-tree | ships with haulpass: mergerfs, Jellyfin, btrfs, ledger formats | all |
-| Compile-time | a Go package that registers itself by name; `haulpass build --with <package>` produces a custom binary including its agents | all |
-| Run-time | a `.so` built with Go's `plugin` package and named in config | Linux, macOS |
-| Hook | a command or HTTP call in config, no code | all |
+| Kind | How | Platforms | State |
+|---|---|---|---|
+| Hook | `after_haul = "<command>"` in a profile, or `--after-haul`. No code. | all | built |
+| Compile-time | a Go package that registers itself by name and is linked into haulpass | all | built (`hook` is one) |
+| Run-time | a `.so` named by absolute path in the profile's `plugins` list | Linux and macOS, plugin flavour of the release | built |
+| On the target | filesystem plugins: mergerfs, btrfs | - | not built |
+| Ledger formats | other ledger layouts | - | not built |
 
-The transfer path itself uses plain POSIX calls and works on any filesystem. Filesystem plugins add extras such as error counters, scrub status and pool awareness.
+A profile lists what it uses and gives each plugin its own section:
 
-A plugin that runs on the agent executes on the target as your user, so it is installed only after confirmation.
+```toml
+[profile.lab]
+to = "msi@10.10.1.10"
+root = "/srv/media/pool"
+plugins = ["/home/sunny/.local/lib/haulpass/jellyfin.so"]
+after_haul = "notify-send 'haulpass' \"$HAULPASS_STAMPED files stamped\""
+
+[profile.lab.plugin.jellyfin]
+url = "http://10.10.1.10:8096"
+```
+
+Plugins are loaded and configured before anything is sent, so a wrong name or setting stops the run early. After the haul each one is told what was stamped. A plugin that fails then is a warning, not an error: the files are stamped already.
+
+### Hook
+
+Runs one command with `sh -c` on the machine haulpass runs on, only when the haul stamped at least one file. The stamped paths arrive on its stdin, one per line. The haul is described by `HAULPASS_PROFILE`, `HAULPASS_TARGET`, `HAULPASS_ROOT`, `HAULPASS_DEST`, `HAULPASS_STAMPED` (a count) and `HAULPASS_BYTES`. The command runs with your rights; treat a profile file like a script.
+
+### Run-time plugins
+
+A run-time plugin is a Go `package main` that exports `func New() plugin.Plugin`. It lives in its own repository, not here. The author's own (Jellyfin library refresh, and later mergerfs and btrfs) are in [snskArora/tools](https://github.com/snskArora/tools) under `haulpass-plugins/`, each with its settings documented there.
+
+```bash
+go build -o haulpass ./cmd/haulpass            # in the haulpass tree; needs a C compiler, so the binary can load plugins
+cd <the plugin's module>
+haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so
+haulpass plugin list                           # says whether this binary can load .so files
+```
+
+The `.so` and the haulpass that loads it must be built against the same haulpass source, with the same Go version and build flags; Go refuses anything else. So the plugin's `go.mod` must resolve `github.com/snskArora/haulpass` to the tree the binary came from. A plugin needs rebuilding only when the code of the `plugin` package, the Go version or the build flags change; changes elsewhere in haulpass leave an existing `.so` loadable. The release has a `linux-amd64-plugins` archive with a haulpass that can load plugins. The static binaries for other platforms cannot load `.so` files.
+
+In the TUI the plugins of the starting profile are set up before the screen opens, so the key prompt appears in the terminal first. A profile switched to later that needs to ask is reported in the log with what to do.
+
+### Planned: mergerfs and btrfs
+
+Both would run on the target, beside the agent, and live with the other plugins in [snskArora/tools](https://github.com/snskArora/tools), not in this repository. The transfer itself uses plain POSIX calls and works on any filesystem; these add what only the filesystem knows.
+
+| Plugin | What it would add |
+|---|---|
+| mergerfs | pool awareness: check that every branch is mounted before a haul (what `require_paths` with marker files does by hand today), show free space per branch and not only for the pool, say which disk a file landed on, and keep trash on the same branch so replacing a file is a rename and not a copy |
+| btrfs | disk health in `doctor` and housekeeping: device error counters and the state and age of the last scrub, so a failing disk is noticed before a verify finds damaged files |
 
 ## Agent
 
@@ -254,6 +332,25 @@ The destination is the profile's `agent_path`, or `--agent-path` for `--to` targ
 - File names are normalised to one Unicode form; names differing only by case are refused.
 - Regular files only. Modification times are preserved. Symlinks and special files are skipped with a warning.
 - One lock per root: two clients cannot write the same target at once.
+
+## The log file
+
+What haulpass tells you is also appended to a plain text file, one line each, with the time and the command:
+
+```
+2026-12-17 02:45:26  haul  started: haulpass haul -d mvs/eng -s /home/me/film
+2026-12-17 02:51:02  haul  3 stamped, 0 skipped, 0 failed, 4.1 GiB in 5m36s over 5 streams
+```
+
+| Point | Behaviour |
+|---|---|
+| Where | `~/.local/state/haulpass/haulpass.log` (`$XDG_STATE_HOME/haulpass/` when that is set; the user cache folder on macOS and Windows). `HAULPASS_LOG=<path>` moves it, `HAULPASS_LOG=off` turns it off. |
+| What | the log panel of the TUI, and what `haul`, `customs`, `import`, `housekeeping` and `ledger migrate` print, errors included. A progress bar is not logged, only the lines that stay. |
+| What not | output asked for with `--json`, and anything haulpass runs on a target for a client: the client keeps the record. Passwords and keys never reach it; the command line does. |
+| Size | at most 70000 lines. When it is full the oldest tenth is dropped. |
+| Several haulpass at once | they share the file; each write is locked. |
+
+Follow it live with `tail -f ~/.local/state/haulpass/haulpass.log`.
 
 ## Other commands
 

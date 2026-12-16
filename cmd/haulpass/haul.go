@@ -28,9 +28,10 @@ import (
 	"github.com/snskArora/haulpass/internal/hauler"
 	"github.com/snskArora/haulpass/internal/transport"
 	"github.com/snskArora/haulpass/internal/wire"
+	"github.com/snskArora/haulpass/plugin"
 )
 
-func flagName(key string) string { return strings.ReplaceAll(key, "_", "-") }
+func flagName(key string) string { return strings.NewReplacer("_", "-", ".", "-").Replace(key) }
 
 func configPath(cmd *cobra.Command) (string, error) {
 	if p, _ := cmd.Flags().GetString("config"); p != "" {
@@ -44,6 +45,7 @@ func haulCmd() *cobra.Command {
 		profile                              string
 		sources                              []string
 		asJSON, dryRun, acceptNew, overwrite bool
+		repair                               bool
 	)
 	cmd := &cobra.Command{
 		Use:     "haul [--profile name | --to user@host --root /path] -d <folder below root> -s <file or folder> [-s ...]",
@@ -70,7 +72,13 @@ Any setting flag overrides the profile for this run only.`,
 			if err != nil {
 				return err
 			}
-			opt.Overwrite, opt.DryRun = overwrite, dryRun
+			opt.Overwrite, opt.DryRun, opt.Repair = overwrite, dryRun, repair
+			var plugins pluginSet
+			if !dryRun {
+				if plugins, err = loadPlugins(s, terminalAsker); err != nil {
+					return err
+				}
+			}
 
 			var dialer transport.Dialer
 			if *s.To == "local" {
@@ -82,7 +90,14 @@ Any setting flag overrides the profile for this run only.`,
 			defer stop()
 			start := time.Now()
 			out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
-			res, err := hauler.Haul(ctx, dialer, opt, args, printer(asJSON, dryRun, out, errOut))
+			show := printer(asJSON, dryRun, out, errOut)
+			var stamped []string
+			res, err := hauler.Haul(ctx, dialer, opt, args, func(e hauler.Event) {
+				if e.Kind == hauler.Stamped {
+					stamped = append(stamped, e.Path)
+				}
+				show(e)
+			})
 			err = explain(err, text(s.AgentPath, ".local/bin/haulpass"))
 			took := time.Since(start).Round(time.Millisecond)
 			switch {
@@ -93,11 +108,32 @@ Any setting flag overrides the profile for this run only.`,
 			case dryRun:
 				fmt.Fprintf(errOut, "dry run: %d already on the target, nothing sent\n", res.Skipped)
 			default:
-				fmt.Fprintf(errOut, "\r\033[K%d stamped, %d skipped, %d failed, %s in %s%s\n",
+				if f, ok := fileOf(errOut); ok && term.IsTerminal(int(f.Fd())) {
+					fmt.Fprint(errOut, "\r\033[K")
+				}
+				fmt.Fprintf(errOut, "%d stamped, %d skipped, %d failed, %s in %s%s\n",
 					res.Sent, res.Skipped, len(res.Failed), human(res.Bytes), took, over(res.Streams))
 				if res.Raw > 0 {
 					fmt.Fprintf(errOut, "compression: %s sent as %s (%.1f%% saved), effort at the end: %s\n",
 						human(res.Raw), human(res.Wire), 100*(1-float64(res.Wire)/float64(res.Raw)), res.Level)
+				}
+			}
+			if res != nil && !dryRun {
+				name := profile
+				if name == "" && !cmd.Flags().Changed("to") {
+					if path, perr := configPath(cmd); perr == nil {
+						if f, lerr := config.Load(path); lerr == nil {
+							name = f.Default
+						}
+					}
+				}
+				for _, line := range plugins.afterHaul(cmd.Context(), plugin.Report{Profile: name, Target: *s.To, Root: *s.Root, Dest: opt.Dest,
+					Stamped: stamped, Skipped: res.Skipped, Failed: len(res.Failed), Bytes: res.Bytes}) {
+					if asJSON {
+						_ = json.NewEncoder(out).Encode(map[string]any{"kind": "plugin", "message": line})
+					} else {
+						fmt.Fprintln(errOut, line)
+					}
 				}
 			}
 			return err
@@ -108,6 +144,7 @@ Any setting flag overrides the profile for this run only.`,
 	settingFlags(cmd)
 	f.StringArrayVarP(&sources, "src", "s", nil, "file or folder to haul; repeat for more")
 	f.BoolVar(&overwrite, "overwrite", false, "let this one transfer replace files whose content differs")
+	f.BoolVar(&repair, "repair", false, "have the target read back files it already has; replace any that no longer match the original")
 	f.BoolVar(&acceptNew, "accept-new-host-key", false, "record the key of a host not yet in known_hosts")
 	f.BoolVar(&dryRun, "dry-run", false, "plan and check, send nothing")
 	f.BoolVar(&asJSON, "json", false, "print events as JSON lines")
@@ -329,13 +366,16 @@ func knownAlgorithms(check ssh.HostKeyCallback, addr string) []string {
 	return out
 }
 
+// readPassword asks at the terminal; tests replace it.
+var readPassword = func(target string) (string, error) {
+	fmt.Fprintf(os.Stderr, "%s password: ", target)
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	return string(b), err
+}
+
 func askPassword(target string) func() (string, error) {
-	return func() (string, error) {
-		fmt.Fprintf(os.Stderr, "%s password: ", target)
-		b, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Fprintln(os.Stderr)
-		return string(b), err
-	}
+	return func() (string, error) { return readPassword(target) }
 }
 
 // explain adds what to do about the two failures a first run against a new target usually hits.
@@ -373,7 +413,7 @@ func printer(asJSON, dryRun bool, out, errOut io.Writer) func(hauler.Event) {
 		return func(e hauler.Event) { _ = enc.Encode(e) }
 	}
 	live, fd := false, 0
-	if f, ok := errOut.(*os.File); ok {
+	if f, ok := fileOf(errOut); ok {
 		fd = int(f.Fd())
 		live = term.IsTerminal(fd)
 	}
@@ -387,6 +427,11 @@ func printer(asJSON, dryRun bool, out, errOut io.Writer) func(hauler.Event) {
 			}
 			return
 		case hauler.Started:
+			return
+		case hauler.Comparing:
+			if live {
+				fmt.Fprintf(errOut, "\r\033[Kcomparing with the target  %s", e.Message)
+			}
 			return
 		}
 		bar.update(e)

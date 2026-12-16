@@ -55,7 +55,12 @@ func installAgent(sh shell, binary []byte, dest string, checkPlatform bool) (str
 		drop()
 		return "", fmt.Errorf("the copy on the target does not match (sha256 %q, want %s); nothing was replaced", got, want)
 	}
-	ver, err := sh.Run(tmp+" --version", nil)
+	run := tmp
+	if !strings.HasPrefix(dest, "/") {
+		// without a slash in front a bare name would be looked up in PATH
+		run = "./" + tmp
+	}
+	ver, err := sh.Run(run+" --version", nil)
 	if err != nil {
 		drop()
 		return "", fmt.Errorf("the binary does not run on the target, nothing was replaced: %w", err)
@@ -92,7 +97,7 @@ type installTarget struct {
 }
 
 func unitQuote(s string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(s) + `"`
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%", "$", "$$").Replace(s) + `"`
 }
 
 // timerUnits are a systemd user service and timer that run housekeeping for one profile's library. They need no root.
@@ -146,6 +151,7 @@ func installCmd() *cobra.Command {
 	var (
 		profiles, tos     []string
 		binary, agentPath string
+		knownHosts        string
 		acceptNew, timer  bool
 	)
 	cmd := &cobra.Command{
@@ -161,7 +167,7 @@ already holds the same binary is left alone.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var targets []installTarget
 			for _, to := range tos {
-				targets = append(targets, installTarget{to: to, agentPath: agentPath})
+				targets = append(targets, installTarget{to: to, agentPath: agentPath, knownHosts: knownHosts})
 			}
 			if len(profiles) > 0 || len(tos) == 0 {
 				cfg, err := configPath(cmd)
@@ -230,6 +236,7 @@ already holds the same binary is left alone.`,
 	f.StringArrayVar(&profiles, "profile", nil, "profile whose target gets the agent; repeat for more")
 	f.StringArrayVar(&tos, "to", nil, "target as user@host[:port]; repeat for more")
 	f.StringVar(&agentPath, "agent-path", "", "where the binary goes on a --to target (default .local/bin/haulpass)")
+	f.StringVar(&knownHosts, "known-hosts", "", "known_hosts file for --to targets (default ~/.ssh/known_hosts)")
 	f.StringVar(&binary, "binary", "", "install this file and not the running binary, for a target of another OS or CPU")
 	f.BoolVar(&acceptNew, "accept-new-host-key", false, "record the key of a host not yet in known_hosts")
 	f.BoolVar(&timer, "timer", false, "also install a systemd user timer that runs housekeeping for each --profile target")

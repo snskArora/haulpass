@@ -111,12 +111,18 @@ func (s *state) handle(m proto.Message, payload []byte) proto.Message {
 		return &wire.StampReply{Status: bad, Trashed: trashed}
 	case *wire.Have:
 		return s.have(m)
+	case *wire.Check:
+		return s.check(m)
 	case *wire.Abort:
 		return &wire.AbortReply{Status: s.abort(m)}
 	case *wire.Batch:
 		return s.batch(m, payload)
 	case *wire.Bye:
 		if s.lock != nil {
+			// the session that holds the root tidies the ledger once, after every replacement of the haul
+			if s.ledger != nil {
+				_ = s.ledger.Compact()
+			}
 			s.lock.Close()
 			s.lock = nil
 		}
@@ -156,6 +162,10 @@ func (s *state) hello(m *wire.Hello) *wire.HelloReply {
 	}
 	if strings.ContainsAny(name, "/\\") {
 		r.Status = st(wire.Code_BAD_PATH, fmt.Errorf("ledger name %q must not contain a path", name))
+		return r
+	}
+	if other := ledger.Other(root, name); other != "" {
+		r.Status = st(wire.Code_ERROR, ledger.Mismatch(name, other))
 		return r
 	}
 	if m.Browse {
@@ -209,7 +219,11 @@ func (s *state) session(root, id string, control bool) error {
 		return err
 	}
 	if err := fsx.Lock(f, false); err != nil {
+		b, _ := os.ReadFile(lockPath)
 		f.Close()
+		if strings.HasPrefix(string(b), "migrate ") {
+			return fmt.Errorf("a ledger migration is running on this root; \"haulpass ledger migrate --new-hash ...\" follows it, with --stop it stops: %w", err)
+		}
 		return fmt.Errorf("another transfer holds this root: %w", err)
 	}
 	if err := f.Truncate(0); err == nil {
@@ -593,7 +607,8 @@ func (s *state) batch(m *wire.Batch, payload []byte) *wire.BatchReply {
 			res.Status = st(wire.Code_BAD_PATH, err)
 			continue
 		}
-		if sum, ok := s.ledger.Hash(f.Path); ok && bytes.Equal(sum, f.Hash) {
+		// already stamped by an earlier try of this batch, unless the sender means to replace what is there
+		if sum, ok := s.ledger.Hash(f.Path); ok && bytes.Equal(sum, f.Hash) && !f.Overwrite {
 			if _, err := os.Lstat(full); err == nil {
 				continue
 			}
@@ -736,5 +751,33 @@ func (s *state) list(m *wire.List) *wire.ListReply {
 		}
 		r.Entries = append(r.Entries, ent)
 	}
+	return r
+}
+
+// check reads a stamped file back from the disk and says whether it still has the hash the sender expects.
+func (s *state) check(m *wire.Check) *wire.CheckReply {
+	r := &wire.CheckReply{}
+	full, err := resolve(s.root, m.Path)
+	if err != nil {
+		r.Status = st(wire.Code_BAD_PATH, err)
+		return r
+	}
+	f, err := os.Open(full)
+	if errors.Is(err, fs.ErrNotExist) {
+		return r
+	}
+	if err != nil {
+		r.Status = fail(err)
+		return r
+	}
+	defer f.Close()
+	sum, err := customs.Officer{Hash: s.algo, Report: func(n uint64) error {
+		return wire.Write(s.rw, &wire.Progress{Path: m.Path, Bytes: n}, nil)
+	}}.Inspect(f)
+	if err != nil {
+		// a file that cannot be read is as good as damaged: the sender replaces it
+		return r
+	}
+	r.Same = bytes.Equal(sum, m.Hash)
 	return r
 }

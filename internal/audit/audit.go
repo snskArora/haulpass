@@ -9,8 +9,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snskArora/haulpass/internal/agent"
@@ -40,6 +44,8 @@ type Event struct {
 	Total   int    `json:"total,omitempty"`
 	Bytes   uint64 `json:"bytes,omitempty"`
 	Bad     int    `json:"bad,omitempty"`
+	// Rate is bytes per second since the run started, on progress events that know it.
+	Rate uint64 `json:"rate,omitempty"`
 }
 
 // Problem reports whether the event is a finding the user has to act on.
@@ -51,6 +57,31 @@ type Library struct {
 	Root   string
 	Hash   string
 	Ledger string
+	// Docks are the folders below Root that a scan walks for untracked files. Empty means the whole root.
+	Docks []string
+	// Jobs is how many files a verify reads at the same time. Zero picks by the processors of this machine.
+	Jobs int
+	// Embargos are left out of a scan: a path below Root, or a name pattern that applies at any depth.
+	Embargos []string
+}
+
+// embargoed reports whether rel is left out of a scan. An entry with a slash is matched against the path below
+// the root, one without against the file or folder name; both may use * and ?.
+func (l Library) embargoed(rel string) bool {
+	for _, e := range l.Embargos {
+		e = strings.Trim(filepath.ToSlash(strings.TrimSpace(e)), "/")
+		if e == "" {
+			continue
+		}
+		target := rel
+		if !strings.Contains(e, "/") {
+			target = path.Base(rel)
+		}
+		if ok, _ := path.Match(e, target); ok || e == rel {
+			return true
+		}
+	}
+	return false
 }
 
 func (l Library) open() (*ledger.Ledger, string, error) {
@@ -67,8 +98,19 @@ func (l Library) open() (*ledger.Ledger, string, error) {
 	if name == "" {
 		name = ledger.DefaultName(hashes.Name(l.Hash))
 	}
+	if other := ledger.Other(l.Root, name); other != "" {
+		return nil, "", ledger.Mismatch(name, other)
+	}
 	led, err := ledger.Open(filepath.Join(l.Root, name), filepath.Join(l.Root, agent.StateDir, "ledger.lock"))
 	return led, name, err
+}
+
+// Workers turns a jobs setting into a worker count: zero means one per processor, at least 2 and at most 16.
+func Workers(jobs int) int {
+	if jobs < 1 {
+		return min(max(runtime.NumCPU(), 2), 16)
+	}
+	return jobs
 }
 
 func within(rel, prefix string) bool {
@@ -83,78 +125,188 @@ func (l Library) Verify(prefix string, scan bool, emit func(Event)) (bad int, er
 		return 0, err
 	}
 	prefix = strings.Trim(filepath.ToSlash(prefix), "/")
+	if prefix != "" {
+		if err := agent.ValidRel(prefix); err != nil {
+			return 0, fmt.Errorf("path: %w", err)
+		}
+	}
+	// an explicit path wins over the docks
+	starts := []string{prefix}
+	if prefix == "" && len(l.Docks) > 0 {
+		starts = nil
+		for _, d := range l.Docks {
+			d = strings.Trim(filepath.ToSlash(d), "/")
+			if err := agent.ValidRel(d); err != nil {
+				return 0, fmt.Errorf("scan.docks: %w", err)
+			}
+			starts = append(starts, d)
+		}
+	}
+	// a haul may stamp or replace files while this runs; the ledger is read again before a file is called bad
+	current := func(rel string) ([]byte, bool) {
+		_ = led.Refresh()
+		return led.Hash(rel)
+	}
 	var todo []ledger.Entry
 	for _, e := range led.Entries() {
 		if within(e.Path, prefix) {
 			todo = append(todo, e)
 		}
 	}
+	var mu sync.Mutex
 	find := func(kind, p, msg string) {
 		bad++
 		emit(Event{Kind: kind, Path: p, Message: msg})
 	}
 	var bytesDone uint64
-	last := time.Now()
-	for i, e := range todo {
-		full := filepath.Join(l.Root, filepath.FromSlash(e.Path))
-		f, err := os.Open(full)
+	done := 0
+	last, began := time.Now(), time.Now()
+	rate := func() uint64 {
+		if secs := time.Since(began).Seconds(); secs >= 1 {
+			return uint64(float64(bytesDone) / secs)
+		}
+		return 0
+	}
+	// everything the workers share is touched with the lock held: the counters, the ledger and the event stream
+	inspect := func(e ledger.Entry) {
+		kind, msg := "", ""
+		var sum []byte
+		f, err := os.Open(filepath.Join(l.Root, filepath.FromSlash(e.Path)))
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			find(Missing, e.Path, "in the ledger, not on the disk")
+			kind, msg = Missing, "in the ledger, not on the disk"
 		case err != nil:
-			find(Unread, e.Path, err.Error())
+			kind, msg = Unread, err.Error()
 		default:
-			base := bytesDone
-			sum, err := customs.Officer{Hash: l.Hash, Report: func(n uint64) error {
-				emit(Event{Kind: Progress, Path: e.Path, Done: i, Total: len(todo), Bytes: base + n})
+			var seen uint64
+			sum, err = customs.Officer{Hash: l.Hash, Report: func(n uint64) error {
+				mu.Lock()
+				bytesDone += n - seen
+				seen = n
+				emit(Event{Kind: Progress, Path: e.Path, Done: done, Total: len(todo), Bytes: bytesDone, Rate: rate()})
+				mu.Unlock()
 				return nil
 			}}.Inspect(f)
-			if fi, serr := f.Stat(); serr == nil {
-				bytesDone += uint64(fi.Size())
+			if fi, serr := f.Stat(); serr == nil && err == nil && uint64(fi.Size()) > seen {
+				mu.Lock()
+				bytesDone += uint64(fi.Size()) - seen
+				mu.Unlock()
 			}
 			f.Close()
 			switch {
 			case err != nil:
-				find(Unread, e.Path, err.Error())
+				kind, msg = Unread, err.Error()
 			case !bytes.Equal(sum, e.Sum):
-				find(Mismatch, e.Path, "content no longer matches the ledger")
+				kind, msg = Mismatch, "content no longer matches the ledger"
 			}
 		}
-		if time.Since(last) > 500*time.Millisecond || i == len(todo)-1 {
+		mu.Lock()
+		defer mu.Unlock()
+		done++
+		switch kind {
+		case Missing:
+			if _, still := current(e.Path); still {
+				find(kind, e.Path, msg)
+			}
+		case Mismatch:
+			if now, ok := current(e.Path); !ok || !bytes.Equal(sum, now) {
+				find(kind, e.Path, msg)
+			}
+		case Unread:
+			find(kind, e.Path, msg)
+		}
+		if time.Since(last) > 500*time.Millisecond || done == len(todo) {
 			last = time.Now()
-			emit(Event{Kind: Progress, Done: i + 1, Total: len(todo), Bytes: bytesDone})
+			emit(Event{Kind: Progress, Done: done, Total: len(todo), Bytes: bytesDone, Rate: rate()})
 		}
 	}
-	if scan {
-		start := l.Root
-		if prefix != "" {
-			start = filepath.Join(l.Root, filepath.FromSlash(prefix))
-		}
-		werr := filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					find(Unread, p, err.Error())
-				}
-				return nil
+	queue := make(chan ledger.Entry)
+	var wg sync.WaitGroup
+	for range Workers(l.Jobs) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for e := range queue {
+				inspect(e)
 			}
+		}()
+	}
+	for _, e := range todo {
+		queue <- e
+	}
+	close(queue)
+	wg.Wait()
+	if scan {
+		// folders are read several at a time; what looks untracked is confirmed against the ledger afterwards
+		var (
+			fmu       sync.Mutex
+			untracked []string
+			unread    [][2]string
+			dirs      sync.WaitGroup
+			slots     = make(chan struct{}, Workers(l.Jobs))
+		)
+		consider := func(p string, d fs.DirEntry) (descend bool) {
 			rel, _ := filepath.Rel(l.Root, p)
 			rel = filepath.ToSlash(rel)
-			if agent.Internal(rel) {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
+			if rel != "." && (agent.Internal(rel) || l.embargoed(rel)) {
+				return false
 			}
-			if d.IsDir() || !d.Type().IsRegular() || (filepath.Dir(p) == l.Root && (d.Name() == name || strings.HasPrefix(d.Name(), ".manifest."))) {
-				return nil
+			if d.IsDir() {
+				return true
+			}
+			if !d.Type().IsRegular() || (filepath.Dir(p) == l.Root && (d.Name() == name || strings.HasPrefix(d.Name(), ".manifest."))) {
+				return false
 			}
 			if _, ok := led.Hash(rel); !ok {
+				fmu.Lock()
+				untracked = append(untracked, rel)
+				fmu.Unlock()
+			}
+			return false
+		}
+		var walk func(dir string)
+		walk = func(dir string) {
+			defer dirs.Done()
+			slots <- struct{}{}
+			entries, err := os.ReadDir(dir)
+			<-slots
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					fmu.Lock()
+					rel, _ := filepath.Rel(l.Root, dir)
+					unread = append(unread, [2]string{filepath.ToSlash(rel), err.Error()})
+					fmu.Unlock()
+				}
+				return
+			}
+			for _, d := range entries {
+				if p := filepath.Join(dir, d.Name()); consider(p, d) {
+					dirs.Add(1)
+					go walk(p)
+				}
+			}
+		}
+		for _, from := range starts {
+			start := filepath.Join(l.Root, filepath.FromSlash(from))
+			fi, err := os.Lstat(start)
+			if err != nil {
+				continue
+			}
+			if consider(start, fs.FileInfoToDirEntry(fi)) {
+				dirs.Add(1)
+				go walk(start)
+			}
+		}
+		dirs.Wait()
+		sort.Slice(unread, func(i, j int) bool { return unread[i][0] < unread[j][0] })
+		for _, u := range unread {
+			find(Unread, u[0], u[1])
+		}
+		sort.Strings(untracked)
+		for _, rel := range untracked {
+			if _, ok := current(rel); !ok {
 				find(Untracked, rel, "on the disk, not in the ledger")
 			}
-			return nil
-		})
-		if werr != nil {
-			return bad, werr
 		}
 	}
 	emit(Event{Kind: Summary, Done: len(todo), Total: len(todo), Bytes: bytesDone, Bad: bad})
@@ -186,48 +338,89 @@ func (l Library) Adopt(claims []Claim, emit func(Event)) (bad int, err error) {
 		bad++
 		emit(Event{Kind: kind, Path: p, Message: msg})
 	}
-	var add []ledger.Entry
-	for i, c := range claims {
-		want, herr := hex.DecodeString(c.Hash)
-		if err := agent.ValidRel(c.Path); err != nil || herr != nil || len(want) == 0 {
-			find(Unread, c.Path, "not a usable path or hash")
-			continue
-		}
-		if have, ok := led.Hash(c.Path); ok {
-			if bytes.Equal(have, want) {
-				emit(Event{Kind: Known, Path: c.Path})
-			} else {
-				find(Mismatch, c.Path, "the ledger already lists this path with other content")
-			}
-			continue
-		}
+	var (
+		mu    sync.Mutex
+		add   []ledger.Entry
+		seen  int
+		wg    sync.WaitGroup
+		queue = make(chan Claim)
+	)
+	// the copies on the target are read back several at a time; counters and events are touched with the lock held
+	prove := func(c Claim, want []byte) {
+		kind, msg := "", ""
 		f, err := os.Open(filepath.Join(l.Root, filepath.FromSlash(c.Path)))
-		if errors.Is(err, fs.ErrNotExist) {
-			find(Missing, c.Path, "not on the target")
-			continue
-		}
-		if err != nil {
-			find(Unread, c.Path, err.Error())
-			continue
-		}
-		var sum []byte
-		if fi, serr := f.Stat(); serr == nil && fi.Mode().IsRegular() && uint64(fi.Size()) == c.Size {
-			sum, err = customs.Officer{Hash: l.Hash, Report: func(n uint64) error {
-				emit(Event{Kind: Progress, Path: c.Path, Done: i, Total: len(claims), Bytes: n})
-				return nil
-			}}.Inspect(f)
-		}
-		f.Close()
 		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			kind, msg = Missing, "not on the target"
 		case err != nil:
-			find(Unread, c.Path, err.Error())
-		case !bytes.Equal(sum, want):
-			find(Mismatch, c.Path, "the copy on the target differs from the original")
+			kind, msg = Unread, err.Error()
 		default:
-			add = append(add, ledger.Entry{Path: c.Path, Sum: want})
-			emit(Event{Kind: Adopted, Path: c.Path})
+			var sum []byte
+			if fi, serr := f.Stat(); serr == nil && fi.Mode().IsRegular() && uint64(fi.Size()) == c.Size {
+				sum, err = customs.Officer{Hash: l.Hash, Report: func(n uint64) error {
+					mu.Lock()
+					emit(Event{Kind: Progress, Path: c.Path, Done: seen, Total: len(claims), Bytes: n})
+					mu.Unlock()
+					return nil
+				}}.Inspect(f)
+			}
+			f.Close()
+			switch {
+			case err != nil:
+				kind, msg = Unread, err.Error()
+			case !bytes.Equal(sum, want):
+				kind, msg = Mismatch, "the copy on the target differs from the original"
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		seen++
+		if kind != "" {
+			find(kind, c.Path, msg)
+			return
+		}
+		add = append(add, ledger.Entry{Path: c.Path, Sum: want})
+		emit(Event{Kind: Adopted, Path: c.Path})
+	}
+	for range Workers(l.Jobs) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range queue {
+				want, _ := hex.DecodeString(c.Hash)
+				prove(c, want)
+			}
+		}()
+	}
+	claimed := map[string]bool{}
+	for _, c := range claims {
+		if claimed[c.Path] {
+			continue
+		}
+		claimed[c.Path] = true
+		want, herr := hex.DecodeString(c.Hash)
+		mu.Lock()
+		verr := agent.ValidRel(c.Path)
+		have, known := led.Hash(c.Path)
+		switch {
+		case verr != nil || herr != nil || len(want) == 0:
+			seen++
+			find(Unread, c.Path, "not a usable path or hash")
+		case known && bytes.Equal(have, want):
+			seen++
+			emit(Event{Kind: Known, Path: c.Path})
+		case known:
+			seen++
+			find(Mismatch, c.Path, "the ledger already lists this path with other content")
+		}
+		mu.Unlock()
+		if verr == nil && herr == nil && len(want) > 0 && !known {
+			queue <- c
 		}
 	}
+	close(queue)
+	wg.Wait()
+	sort.Slice(add, func(i, j int) bool { return add[i].Path < add[j].Path })
 	if len(add) > 0 {
 		if err := led.AppendMany(add); err != nil {
 			return bad, err
@@ -260,8 +453,18 @@ func (l Library) Tidy(k Keep, now time.Time) (parts int, busy bool, err error) {
 	if err := fsx.Lock(lock, false); err != nil {
 		return 0, true, nil
 	}
-	if k.Trash > 0 {
-		agent.PurgeTrash(l.Root, k.Trash, now)
+	// the lock says who holds it; a note left by an earlier holder must not be taken for this one
+	if err := lock.Truncate(0); err == nil {
+		_, _ = lock.WriteAt([]byte(fmt.Sprintf("housekeeping %d\n", os.Getpid())), 0)
+		defer func() { _ = lock.Truncate(0) }()
+	}
+	// a haul that ended without its goodbye leaves replaced lines in the ledger; they are dropped here
+	if led, _, err := l.open(); err == nil {
+		_ = led.Compact()
+	}
+	if k.Trash >= 0 {
+		// zero retention means nothing is kept, so whatever an earlier setting left behind goes too
+		agent.PurgeTrash(l.Root, max(k.Trash, time.Nanosecond), now)
 	}
 	if k.Parts <= 0 {
 		return 0, false, nil

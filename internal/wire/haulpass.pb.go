@@ -1687,6 +1687,111 @@ func (x *ListReply) GetEntries() []*ListEntry {
 	return nil
 }
 
+// Check asks whether the file on the target's disk still has this hash. It is read back in full.
+type Check struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Hash          []byte                 `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Check) Reset() {
+	*x = Check{}
+	mi := &file_haulpass_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Check) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Check) ProtoMessage() {}
+
+func (x *Check) ProtoReflect() protoreflect.Message {
+	mi := &file_haulpass_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Check.ProtoReflect.Descriptor instead.
+func (*Check) Descriptor() ([]byte, []int) {
+	return file_haulpass_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *Check) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *Check) GetHash() []byte {
+	if x != nil {
+		return x.Hash
+	}
+	return nil
+}
+
+type CheckReply struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Status        *Status                `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	Same          bool                   `protobuf:"varint,2,opt,name=same,proto3" json:"same,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckReply) Reset() {
+	*x = CheckReply{}
+	mi := &file_haulpass_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckReply) ProtoMessage() {}
+
+func (x *CheckReply) ProtoReflect() protoreflect.Message {
+	mi := &file_haulpass_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckReply.ProtoReflect.Descriptor instead.
+func (*CheckReply) Descriptor() ([]byte, []int) {
+	return file_haulpass_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *CheckReply) GetStatus() *Status {
+	if x != nil {
+		return x.Status
+	}
+	return nil
+}
+
+func (x *CheckReply) GetSame() bool {
+	if x != nil {
+		return x.Same
+	}
+	return false
+}
+
 var File_haulpass_proto protoreflect.FileDescriptor
 
 const file_haulpass_proto_rawDesc = "" +
@@ -1805,7 +1910,14 @@ const file_haulpass_proto_rawDesc = "" +
 	"\astamped\x18\x04 \x01(\bR\astamped\"j\n" +
 	"\tListReply\x12+\n" +
 	"\x06status\x18\x01 \x01(\v2\x13.haulpass.v1.StatusR\x06status\x120\n" +
-	"\aentries\x18\x02 \x03(\v2\x16.haulpass.v1.ListEntryR\aentries*d\n" +
+	"\aentries\x18\x02 \x03(\v2\x16.haulpass.v1.ListEntryR\aentries\"/\n" +
+	"\x05Check\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
+	"\x04hash\x18\x02 \x01(\fR\x04hash\"M\n" +
+	"\n" +
+	"CheckReply\x12+\n" +
+	"\x06status\x18\x01 \x01(\v2\x13.haulpass.v1.StatusR\x06status\x12\x12\n" +
+	"\x04same\x18\x02 \x01(\bR\x04same*d\n" +
 	"\x04Code\x12\x06\n" +
 	"\x02OK\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\x10\n" +
@@ -1830,7 +1942,7 @@ func file_haulpass_proto_rawDescGZIP() []byte {
 }
 
 var file_haulpass_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_haulpass_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_haulpass_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
 var file_haulpass_proto_goTypes = []any{
 	(Code)(0),              // 0: haulpass.v1.Code
 	(*Status)(nil),         // 1: haulpass.v1.Status
@@ -1860,6 +1972,8 @@ var file_haulpass_proto_goTypes = []any{
 	(*List)(nil),           // 25: haulpass.v1.List
 	(*ListEntry)(nil),      // 26: haulpass.v1.ListEntry
 	(*ListReply)(nil),      // 27: haulpass.v1.ListReply
+	(*Check)(nil),          // 28: haulpass.v1.Check
+	(*CheckReply)(nil),     // 29: haulpass.v1.CheckReply
 }
 var file_haulpass_proto_depIdxs = []int32{
 	0,  // 0: haulpass.v1.Status.code:type_name -> haulpass.v1.Code
@@ -1879,11 +1993,12 @@ var file_haulpass_proto_depIdxs = []int32{
 	1,  // 14: haulpass.v1.HaveReply.status:type_name -> haulpass.v1.Status
 	1,  // 15: haulpass.v1.ListReply.status:type_name -> haulpass.v1.Status
 	26, // 16: haulpass.v1.ListReply.entries:type_name -> haulpass.v1.ListEntry
-	17, // [17:17] is the sub-list for method output_type
-	17, // [17:17] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	1,  // 17: haulpass.v1.CheckReply.status:type_name -> haulpass.v1.Status
+	18, // [18:18] is the sub-list for method output_type
+	18, // [18:18] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_haulpass_proto_init() }
@@ -1897,7 +2012,7 @@ func file_haulpass_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_haulpass_proto_rawDesc), len(file_haulpass_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   27,
+			NumMessages:   29,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

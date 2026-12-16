@@ -48,12 +48,20 @@ func runTUI(cmd *cobra.Command, profile string, acceptNew bool) error {
 			}
 		}
 	}
+	first, err := loadPlugins(s, terminalAsker)
+	if err != nil {
+		return err
+	}
+	session := &sessionPlugins{sets: map[string]pluginSet{profile: first}}
 	return tui.Run(tui.Deps{
-		Version:  version,
-		File:     file,
-		Profile:  profile,
-		Settings: s,
-		Options:  options,
+		AfterHaul: session.after,
+		Log:       func(line string) { journal.Line("tui", line) },
+		Explain:   func(err error) error { return explain(err, text(s.AgentPath, ".local/bin/haulpass")) },
+		Version:   version,
+		File:      file,
+		Profile:   profile,
+		Settings:  s,
+		Options:   options,
 		Dialer: func(s config.Settings, password func() (string, error)) (transport.Dialer, error) {
 			if *s.To == "local" {
 				return agent.Local{Options: agent.Options{Version: version}}, nil

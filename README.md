@@ -4,7 +4,7 @@ File sync with a customs desk. Haul -> verify -> record. No pass, no stamp.
 
 Verified file transfer to servers you own, with a terminal UI: files are hauled to the target, read back from its disk at customs, and only those that pass are stamped into the ledger.
 
-**Status: early.** Hauling, the TUI, verify, import, housekeeping, doctor and agent install work. Plugins and a few extras from the v1 list are not built yet. [CHEATSHEET.md](CHEATSHEET.md) has the commands on one page. [wiki.md](wiki.md) has the full design and says what exists.
+**Status: early.** Hauling, the TUI, verify, import, housekeeping, doctor and agent install work. Plugins work (a built-in hook, and run-time `.so` plugins kept in their own repositories); the target-side plugins and a few extras from the v1 list are not built yet. [CHEATSHEET.md](CHEATSHEET.md) has the commands on one page. [wiki.md](wiki.md) has the full design and says what exists.
 
 ## Why another transfer tool
 
@@ -31,7 +31,7 @@ The server side is the same binary, started over your existing SSH login. There 
 | `verify` | checks every file against the ledger, on demand; a schedule can be enabled per profile |
 | Agent | embedded in the client, installed over SSH to one or many targets, optional systemd user timer for housekeeping (trash purge, scheduled verify when enabled) |
 | Config | one file, several profiles over a shared base, interactive `config create` and `config update` |
-| Plugins | in-tree (mergerfs, Jellyfin, btrfs, ledger formats), compile-time Go packages, run-time `.so` on Linux and macOS, plus declarative hooks |
+| Plugins | built-in hook, compile-time Go packages, run-time `.so` on Linux and macOS, plus declarative hooks |
 | Extras | `doctor`, headless mode with machine-readable events, transfer receipts, metrics for node-exporter, optional `ffprobe` check of sources |
 | Releases | Linux, macOS and Windows binaries |
 
@@ -40,7 +40,7 @@ The server side is the same binary, started over your existing SSH login. There 
 | Area | What |
 |---|---|
 | One-to-many | read and hash once, send to several targets, each verifying on its own |
-| Many-to-one and pull | sources on several different machines hauled into one target in a single run; fetch with verification against the ledger; repair a damaged file from its original |
+| Many-to-one and pull | sources on several different machines hauled into one target in a single run; fetch with verification against the ledger |
 | QUIC | optional transport for long, lossy links |
 | Browser GUI | a second front end on the same engine |
 | Branch steering | write to several disks of a pool at once (may be dropped after measuring) |
@@ -67,12 +67,14 @@ With a profile, the settings live in the config file:
 | Command | What |
 |---|---|
 | `haulpass` or `haulpass tui` | the full-screen interface: local files left, target right, queue below. `?` lists the keys |
-| `haul` | send, check at customs, stamp. `--dry-run`, `--overwrite`, `--json` |
+| `haul` | send, check at customs, stamp. `--dry-run`, `--overwrite`, `--repair`, `--json` |
 | `agent install` (alias `upgrade`) | copy this binary to one or more targets, checked before it replaces the old one |
 | `customs` (alias `verify`) | check the target's files against the ledger; `--scan` lists files the ledger does not know |
 | `import` | stamp files copied another way, after proof against the originals |
 | `housekeeping` | purge old trash and abandoned part files; verify when due |
 | `doctor` | check that a target is ready |
+| `plugin list`, `plugin build` | what is built in, and build a run-time plugin |
+| `ledger migrate` | move the ledger to another hash, checking every file against its old hash first |
 | `config create`, `update`, `list`, `show`, `use`, `example`, `path` | profiles |
 
 `go test ./...` runs the tests.
@@ -89,6 +91,8 @@ With a profile, the settings live in the config file:
 | ledger | [internal/ledger](internal/ledger/README.md) |
 | config | [internal/config](internal/config/README.md) |
 | TUI | [internal/tui](internal/tui/README.md) |
+| log file | [internal/logfile](internal/logfile/README.md) |
+| plugin interface | [plugin](plugin/README.md) |
 | audit: verify, import, housekeeping on the target | [internal/audit](internal/audit/README.md) |
 
 ## Licence

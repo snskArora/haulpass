@@ -18,6 +18,7 @@ import (
 	"github.com/snskArora/haulpass/internal/config"
 	"github.com/snskArora/haulpass/internal/hauler"
 	"github.com/snskArora/haulpass/internal/transport"
+	"github.com/snskArora/haulpass/plugin"
 )
 
 // Deps is what the command line hands the interface.
@@ -30,6 +31,12 @@ type Deps struct {
 	// Dialer builds the way to the target; password is only called for an SSH target.
 	Dialer  func(s config.Settings, password func() (string, error)) (transport.Dialer, error)
 	Options func(config.Settings) (hauler.Options, error)
+	// Explain, when set, adds advice to a connection error.
+	Explain func(error) error
+	// AfterHaul, when set, runs the profile's plugins for a finished haul and returns lines for the log.
+	AfterHaul func(s config.Settings, profile string, r plugin.Report) []string
+	// Log, when set, receives every line of the log panel, for a log file.
+	Log func(line string)
 }
 
 type pane int
@@ -117,6 +124,9 @@ type Model struct {
 	jobs   []*job
 	nextID int
 	log    []string
+	logOff int
+	// mouseOff: the mouse is left to the terminal, so text can be selected and copied
+	mouseOff bool
 }
 
 type connectedMsg struct {
@@ -124,6 +134,8 @@ type connectedMsg struct {
 	browser *hauler.Browser
 	err     error
 }
+
+type pluginMsg []string
 
 type listedMsg struct {
 	gen     int
@@ -164,10 +176,18 @@ func (m *Model) target() string {
 
 func (m *Model) say(line string) {
 	m.log = append(m.log, line)
+	if m.deps.Log != nil {
+		m.deps.Log(line)
+	}
 	if len(m.log) > 500 {
 		m.log = m.log[len(m.log)-500:]
 	}
+	if m.logOff > 0 {
+		m.logOff++
+	}
 }
+
+func (m *Model) scrollLog(by int) { m.logOff = max(m.logOff+by, 0) }
 
 func (m *Model) readLocal() {
 	m.local, m.localErr = nil, nil
@@ -288,13 +308,13 @@ func (m *Model) active() *job {
 }
 
 func (m *Model) startNext() tea.Cmd {
-	if m.active() != nil || m.dialer == nil {
+	if m.active() != nil {
 		return nil
 	}
 	for _, j := range m.jobs {
 		if j.state == queued {
-			m.say(fmt.Sprintf("haul %d started -> %s", j.id, m.where(j.dest)))
-			return j.launch(m.dialer, m.opt)
+			m.say(fmt.Sprintf("haul %d started -> %s", j.id, j.at))
+			return j.launch()
 		}
 	}
 	return nil
@@ -309,8 +329,8 @@ func (m *Model) where(rel string) string {
 	return path.Join(root, rel)
 }
 
-// enqueue turns the selection into hauls: the chosen files go into the open target folder in one haul,
-// and each chosen folder becomes a haul of its own into a folder of the same name there.
+// enqueue turns the whole selection into one haul into the open target folder. A chosen file lands there under
+// its name and a chosen folder as a folder of the same name, so plugins run once for everything picked together.
 func (m *Model) enqueue() tea.Cmd {
 	if m.dialer == nil {
 		m.notice = "not connected to the target"
@@ -324,32 +344,49 @@ func (m *Model) enqueue() tea.Cmd {
 		picked = []string{filepath.Join(m.dir, m.local[m.ll.cursor].name)}
 	}
 	sort.Strings(picked)
-	var files []string
-	add := func(sources []string, dest string) {
-		m.nextID++
-		m.jobs = append(m.jobs, &job{id: m.nextID, sources: sources, dest: dest})
-		m.say(fmt.Sprintf("haul %d queued: %d source(s) -> %s", m.nextID, len(sources), m.where(dest)))
-	}
+	var sources []string
 	for _, p := range picked {
-		fi, err := os.Stat(p)
-		switch {
-		case err != nil:
+		if _, err := os.Stat(p); err != nil {
 			m.say("left out  " + p + "  " + err.Error())
-		case fi.IsDir():
-			add([]string{p}, path.Join(m.rel, filepath.Base(p)))
-		default:
-			files = append(files, p)
+			continue
 		}
+		sources = append(sources, p)
 	}
-	if len(files) > 0 {
-		add(files, m.rel)
+	if len(sources) > 0 {
+		opt := m.opt
+		opt.KeepNames = true
+		m.nextID++
+		m.jobs = append(m.jobs, &job{id: m.nextID, sources: sources, dest: m.rel, at: m.where(m.rel),
+			dialer: m.dialer, opt: opt, settings: m.settings, profile: m.profile})
+		m.say(fmt.Sprintf("haul %d queued: %d source(s) -> %s", m.nextID, len(sources), m.where(m.rel)))
 	}
 	m.selected = map[string]bool{}
 	m.notice = ""
 	return m.startNext()
 }
 
+func text(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// Update handles one message, then opens the prompt for a refused haul if one is waiting and nothing else is open.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	cmd := m.update(msg)
+	if m.modal == noModal {
+		for _, j := range m.jobs {
+			if j.state == conflicted {
+				m.conflict, m.modal = j, conflictModal
+				break
+			}
+		}
+	}
+	return m, cmd
+}
+
+func (m *Model) update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
@@ -360,39 +397,50 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.browser != nil {
 				go msg.browser.Close()
 			}
-			return m, nil
+			return nil
 		}
 		m.loading = false
 		if msg.err != nil {
 			if strings.Contains(msg.err.Error(), "unable to authenticate") {
 				delete(m.passwords, m.target())
 				m.notice = "the target refused that password"
-				return m, m.ask(passwordModal, "", true)
+				return m.ask(passwordModal, "", true)
 			}
 			m.remoteErr = msg.err
-			return m, nil
+			if m.deps.Explain != nil {
+				m.remoteErr = m.deps.Explain(msg.err)
+			}
+			return nil
 		}
 		m.browser = msg.browser
-		return m, tea.Batch(m.listRemote(), m.startNext())
+		return tea.Batch(m.listRemote(), m.startNext())
 	case listedMsg:
 		if msg.gen != m.gen || msg.rel != m.rel {
-			return m, nil
+			return nil
 		}
 		m.loading, m.remote, m.remoteErr = false, msg.entries, msg.err
+		if msg.err != nil && strings.Contains(msg.err.Error(), "no such file or directory") {
+			// a destination that does not exist yet, such as a profile's dest before its first haul
+			m.fresh[msg.rel], m.remoteErr = true, nil
+		}
 		m.rl.move(0, len(m.remote), m.rows())
+	case pluginMsg:
+		for _, line := range msg {
+			m.say(line)
+		}
 	case jobMsg:
-		return m, m.onJob(msg)
+		return m.onJob(msg)
 	case tea.MouseMsg:
 		if m.modal == noModal {
-			return m, m.onMouse(msg)
+			return m.onMouse(msg)
 		}
 	case tea.KeyMsg:
 		if m.modal != noModal {
-			return m, m.onModalKey(msg)
+			return m.onModalKey(msg)
 		}
-		return m, m.onKey(msg)
+		return m.onKey(msg)
 	}
-	return m, nil
+	return nil
 }
 
 func (m *Model) onJob(msg jobMsg) tea.Cmd {
@@ -410,9 +458,6 @@ func (m *Model) onJob(msg jobMsg) tea.Cmd {
 			switch {
 			case errors.As(v.err, &ce):
 				j.state = conflicted
-				if m.modal == noModal {
-					m.conflict, m.modal = j, conflictModal
-				}
 			case v.err != nil && j.state == cancelled:
 				m.say(fmt.Sprintf("haul %d cancelled; what reached the target is kept for a later run", j.id))
 			case v.err != nil:
@@ -429,10 +474,20 @@ func (m *Model) onJob(msg jobMsg) tea.Cmd {
 				}
 				m.say(line)
 			}
-			return tea.Batch(m.startNext(), m.listRemote())
+			return tea.Batch(m.startNext(), m.listRemote(), m.plugins(j))
 		}
 	}
 	return j.wait()
+}
+
+func (m *Model) plugins(j *job) tea.Cmd {
+	if m.deps.AfterHaul == nil || len(j.stamped) == 0 {
+		return nil
+	}
+	s, profile := j.settings, j.profile
+	r := plugin.Report{Profile: profile, Target: text(s.To), Root: text(s.Root), Dest: j.dest, Stamped: j.stamped,
+		Skipped: j.skipped, Failed: j.bad, Bytes: j.total}
+	return func() tea.Msg { return pluginMsg(m.deps.AfterHaul(s, profile, r)) }
 }
 
 func (m *Model) openLocal() {
@@ -504,6 +559,15 @@ func (m *Model) onKey(k tea.KeyMsg) tea.Cmd {
 		l.move(-rows, n, rows)
 	case "pgdown":
 		l.move(rows, n, rows)
+	case "m":
+		if m.mouseOff = !m.mouseOff; m.mouseOff {
+			return tea.DisableMouse
+		}
+		return tea.EnableMouseCellMotion
+	case "[":
+		m.scrollLog(3)
+	case "]":
+		m.scrollLog(-3)
 	case "home", "g":
 		l.move(-n, n, rows)
 	case "end", "G":
@@ -627,12 +691,6 @@ func (m *Model) onModalKey(k tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		m.modal, m.conflict = noModal, nil
-		for _, other := range m.jobs {
-			if other.state == conflicted {
-				m.conflict, m.modal = other, conflictModal
-				break
-			}
-		}
 		return m.startNext()
 	case profileModal:
 		names := m.profiles()
@@ -760,7 +818,16 @@ func (m *Model) onModalKey(k tea.KeyMsg) tea.Cmd {
 
 func (m *Model) onMouse(e tea.MouseMsg) tea.Cmd {
 	g := m.geometry()
-	if e.Y < g.paneTop || e.Y >= g.paneTop+g.paneH {
+	if e.Y >= g.paneTop+g.paneH {
+		switch e.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollLog(3)
+		case tea.MouseButtonWheelDown:
+			m.scrollLog(-3)
+		}
+		return nil
+	}
+	if e.Y < g.paneTop {
 		return nil
 	}
 	p, l, n := localPane, &m.ll, len(m.local)

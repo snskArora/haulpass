@@ -6,6 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/snskArora/haulpass/internal/config"
 	"github.com/snskArora/haulpass/internal/hauler"
 	"github.com/snskArora/haulpass/internal/transport"
 )
@@ -38,17 +39,26 @@ type job struct {
 	dest      string
 	overwrite bool
 	state     jobState
+	// where the haul goes is fixed when it is queued, so switching profile later cannot redirect it
+	at       string
+	dialer   transport.Dialer
+	opt      hauler.Options
+	settings config.Settings
+	profile  string
 
 	files, done, bad, skipped int
 	total, sent               uint64
 	per                       map[string]uint64
 	flights                   map[string]*flight
 	order                     []string
-	start, end                time.Time
-	res                       *hauler.Result
-	err                       error
-	cancel                    context.CancelFunc
-	ch                        chan any
+	stamped                   []string
+	// comparing is the last report of the check before sending; empty once the plan is known
+	comparing  string
+	start, end time.Time
+	res        *hauler.Result
+	err        error
+	cancel     context.CancelFunc
+	ch         chan any
 }
 
 type jobDone struct {
@@ -64,10 +74,11 @@ type jobMsg struct {
 func (j *job) reset() {
 	j.files, j.done, j.bad, j.skipped, j.total, j.sent = 0, 0, 0, 0, 0, 0
 	j.per, j.flights, j.order = map[string]uint64{}, map[string]*flight{}, nil
-	j.res, j.err = nil, nil
+	j.res, j.err, j.stamped = nil, nil, nil
 }
 
-func (j *job) launch(d transport.Dialer, opt hauler.Options) tea.Cmd {
+func (j *job) launch() tea.Cmd {
+	d, opt := j.dialer, j.opt
 	j.reset()
 	j.state, j.start = running, time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -135,7 +146,10 @@ func (j *job) fly(path string, total uint64) *flight {
 // apply folds one engine event into the job and returns a log line when the event deserves one.
 func (j *job) apply(e hauler.Event) string {
 	switch e.Kind {
+	case hauler.Comparing:
+		j.comparing = e.Message
 	case hauler.Planned:
+		j.comparing = ""
 		j.files++
 		j.total += e.Total
 	case hauler.Skipped:
@@ -155,6 +169,7 @@ func (j *job) apply(e hauler.Event) string {
 		}
 	case hauler.Stamped:
 		j.done++
+		j.stamped = append(j.stamped, e.Path)
 		j.set(e.Path, e.Bytes)
 		j.land(e.Path)
 	case hauler.Failed:

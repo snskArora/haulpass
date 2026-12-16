@@ -2,15 +2,29 @@ package fsx
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"strings"
+	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+// Changed is when the file's content or name last changed (its inode change time).
+func Changed(fi os.FileInfo) time.Time {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+	}
+	return fi.ModTime()
+}
+
 // DropCache asks the kernel to forget the file's cached pages, so the next read comes from the disk.
 func DropCache(f *os.File) {
 	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	// the file is about to be read from start to end: let the kernel read further ahead
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_SEQUENTIAL)
 }
 
 // RenameNoReplace moves from to to and fails with fs.ErrExist when to already exists.
@@ -34,6 +48,24 @@ func FreeBytes(path string) (uint64, error) {
 	}
 	return st.Bavail * uint64(st.Bsize), nil
 }
+
+// Rotational reports whether the file lives on a spinning disk, as far as the kernel knows.
+func Rotational(path string) bool {
+	var st unix.Stat_t
+	if unix.Stat(path, &st) != nil {
+		return false
+	}
+	dev := fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+	// a partition has no queue of its own; its disk is one folder up
+	for _, p := range []string{dev + "/queue/rotational", dev + "/../queue/rotational"} {
+		if b, err := os.ReadFile(p); err == nil {
+			return strings.TrimSpace(string(b)) == "1"
+		}
+	}
+	return false
+}
+
+func Unlock(f *os.File) { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }
 
 var ErrLocked = errors.New("locked by another process")
 

@@ -42,8 +42,19 @@ type Settings struct {
 	TrashDays     *float64 `toml:"trash_days,omitempty" ask:"Days a replaced file stays in the trash (0 deletes at once)"`
 	VerifyDays    *float64 `toml:"verify_days,omitempty" ask:"Housekeeping verifies the whole library when the last check is older than this many days (0 or empty: never)"`
 	Housekeeping  *string  `toml:"housekeeping,omitempty" ask:"When the housekeeping timer runs, as a systemd calendar time (empty for daily)"`
+	Plugins       []string `toml:"plugins,omitempty" ask:"Plugins to run: built-in names or absolute paths of .so files, comma separated"`
+	AfterHaul     *string  `toml:"after_haul,omitempty" ask:"Command to run on this machine after a haul that stamped files (empty for none)"`
 	AgentPath     *string  `toml:"agent_path,omitempty" ask:"haulpass binary on the target"`
-	KnownHosts    *string  `toml:"known_hosts,omitempty" ask:"known_hosts file (empty for ~/.ssh/known_hosts)"`
+	// Plugin holds each plugin's own settings, [profile.<name>.plugin.<plugin name>].
+	Plugin     map[string]map[string]string `toml:"plugin,omitempty" ask:"-"`
+	KnownHosts *string                      `toml:"known_hosts,omitempty" ask:"known_hosts file (empty for ~/.ssh/known_hosts)"`
+	// Scan is the [scan] section: what "customs --scan" walks when it looks for untracked files.
+	Scan Scan `toml:"scan,omitempty"`
+}
+
+type Scan struct {
+	Docks    []string `toml:"docks,omitempty" ask:"Scan: folders below the root to walk for untracked files, comma separated (empty for the whole root)"`
+	Embargos []string `toml:"embargos,omitempty" ask:"Scan: files and folders to leave out, as paths below the root or names with * and ?, comma separated (empty for none)"`
 }
 
 // File is the main config file.
@@ -152,9 +163,15 @@ func LoadStandalone(path string) (Settings, error) {
 
 // Merge copies every set field of src over dst.
 func Merge(dst *Settings, src Settings) {
-	d, s := reflect.ValueOf(dst).Elem(), reflect.ValueOf(src)
+	merge(reflect.ValueOf(dst).Elem(), reflect.ValueOf(src))
+}
+
+func merge(d, s reflect.Value) {
 	for i := 0; i < s.NumField(); i++ {
-		if !s.Field(i).IsNil() {
+		switch {
+		case s.Field(i).Kind() == reflect.Struct:
+			merge(d.Field(i), s.Field(i))
+		case !s.Field(i).IsNil():
 			d.Field(i).Set(s.Field(i))
 		}
 	}
@@ -232,6 +249,11 @@ func (s Settings) Validate() error {
 	if s.Housekeeping != nil && strings.ContainsAny(*s.Housekeeping, "\n\r") {
 		bad = append(bad, "housekeeping must be one line")
 	}
+	for _, p := range s.Plugins {
+		if (strings.ContainsAny(p, "/\\") || strings.HasSuffix(p, ".so")) && !strings.HasPrefix(p, "/") {
+			bad = append(bad, "plugin file "+p+" must be given as an absolute path")
+		}
+	}
 	if s.TrashDays != nil && *s.TrashDays < 0 {
 		bad = append(bad, "trash_days cannot be negative")
 	}
@@ -272,14 +294,37 @@ func ParseSize(s string) (uint64, error) {
 	return n, nil
 }
 
+// JoinList writes a list setting as one line of text. A comma inside an item is written as "\,".
+func JoinList(list []string) string {
+	out := make([]string, len(list))
+	for i, item := range list {
+		out[i] = strings.ReplaceAll(item, ",", `\,`)
+	}
+	return strings.Join(out, ", ")
+}
+
+// SplitList reads a list setting from text: items are separated by commas, and "\," is a comma inside an item.
+func SplitList(text string) []string {
+	const kept = "\x00"
+	list := []string{}
+	for _, p := range strings.Split(strings.ReplaceAll(text, `\,`, kept), ",") {
+		if p = strings.TrimSpace(strings.ReplaceAll(p, kept, ",")); p != "" {
+			list = append(list, p)
+		}
+	}
+	return list
+}
+
 // Field is one setting as the interactive wizard sees it.
 type Field struct {
 	Key, Question string
-	index         int
+	index         []int
 }
 
-func Fields() []Field {
-	t := reflect.TypeOf(Settings{})
+// Fields lists every setting. One inside a section has a dotted key, such as scan.docks.
+func Fields() []Field { return fields(reflect.TypeOf(Settings{}), "", nil) }
+
+func fields(t reflect.Type, prefix string, at []int) []Field {
 	var out []Field
 	for i := 0; i < t.NumField(); i++ {
 		q := t.Field(i).Tag.Get("ask")
@@ -287,26 +332,31 @@ func Fields() []Field {
 			continue
 		}
 		key, _, _ := strings.Cut(t.Field(i).Tag.Get("toml"), ",")
-		out = append(out, Field{Key: key, Question: q, index: i})
+		index := append(append([]int(nil), at...), i)
+		if t.Field(i).Type.Kind() == reflect.Struct {
+			out = append(out, fields(t.Field(i).Type, prefix+key+".", index)...)
+			continue
+		}
+		out = append(out, Field{Key: prefix + key, Question: q, index: index})
 	}
 	return out
 }
 
 // Get returns the field's value as text, and whether it is set.
 func (f Field) Get(s Settings) (string, bool) {
-	v := reflect.ValueOf(s).Field(f.index)
+	v := reflect.ValueOf(s).FieldByIndex(f.index)
 	if v.IsNil() {
 		return "", false
 	}
 	if v.Kind() == reflect.Slice {
-		return strings.Join(v.Interface().([]string), ", "), true
+		return JoinList(v.Interface().([]string)), true
 	}
 	return fmt.Sprint(v.Elem().Interface()), true
 }
 
 // Set parses text into the field. Clear unsets it.
 func (f Field) Set(s *Settings, text string) error {
-	v := reflect.ValueOf(s).Elem().Field(f.index)
+	v := reflect.ValueOf(s).Elem().FieldByIndex(f.index)
 	switch v.Interface().(type) {
 	case *string:
 		v.Set(reflect.ValueOf(&text))
@@ -323,18 +373,12 @@ func (f Field) Set(s *Settings, text string) error {
 		}
 		v.Set(reflect.ValueOf(&n))
 	case []string:
-		list := []string{}
-		for _, p := range strings.Split(text, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				list = append(list, p)
-			}
-		}
-		v.Set(reflect.ValueOf(list))
+		v.Set(reflect.ValueOf(SplitList(text)))
 	}
 	return nil
 }
 
 func (f Field) Clear(s *Settings) {
-	v := reflect.ValueOf(s).Elem().Field(f.index)
+	v := reflect.ValueOf(s).Elem().FieldByIndex(f.index)
 	v.Set(reflect.Zero(v.Type()))
 }

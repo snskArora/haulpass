@@ -39,17 +39,40 @@ func clock(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", s/60, s%60)
 }
 
-// fit cuts or pads s to exactly w terminal cells.
-func fit(s string, w int) string {
-	if w <= 0 {
-		return ""
-	}
-	s = strings.Map(func(r rune) rune {
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
 		return r
 	}, s)
+}
+
+// wrap breaks s into lines of exactly w cells; lines after the first are indented.
+func wrap(s string, w int) []string {
+	if w < 8 {
+		return []string{fit(s, w)}
+	}
+	s = clean(s)
+	var out []string
+	room, lead := w, ""
+	for runewidth.StringWidth(s) > room {
+		head := runewidth.Truncate(s, room, "")
+		if head == "" {
+			break
+		}
+		out = append(out, runewidth.FillRight(lead+head, w))
+		s, room, lead = s[len(head):], w-4, "    "
+	}
+	return append(out, runewidth.FillRight(lead+s, w))
+}
+
+// fit cuts or pads s to exactly w terminal cells.
+func fit(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s = clean(s)
 	if runewidth.StringWidth(s) > w {
 		s = runewidth.Truncate(s, w, "~")
 	}

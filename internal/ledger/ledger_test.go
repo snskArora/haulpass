@@ -59,9 +59,30 @@ func TestRefreshSeesAppendsReplacesAndRemovals(t *testing.T) {
 	if got := b.Paths(one); len(got) != 1 || got[0] != "copy of one" {
 		t.Fatalf("paths after replace: %v", got)
 	}
+	// a replace appends; the replaced line stays until the ledger is compacted
 	text, _ := os.ReadFile(path)
-	if n := strings.Count(string(text), "\n"); n != 3 || strings.Count(string(text), "./x/one") != 1 {
-		t.Fatalf("ledger file:\n%s", text)
+	if n := strings.Count(string(text), "\n"); n != 4 || strings.Count(string(text), "./x/one") != 2 {
+		t.Fatalf("ledger file before compacting:\n%s", text)
+	}
+	if err := a.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	text, _ = os.ReadFile(path)
+	if n := strings.Count(string(text), "\n"); n != 3 || strings.Count(string(text), "./x/one") != 1 || !strings.Contains(string(text), "0303  ./x/one") {
+		t.Fatalf("ledger file after compacting:\n%s", text)
+	}
+	before, _ := os.Stat(path)
+	if err := a.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(path); !os.SameFile(before, after) {
+		t.Fatal("a ledger with nothing to drop was rewritten")
+	}
+	if err := b.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := b.Hash("x/one"); !bytes.Equal(h, three) || len(b.Entries()) != 3 {
+		t.Fatal("the compacted ledger reads differently")
 	}
 }
 
@@ -106,5 +127,27 @@ func TestHalfWrittenLineIsLeftForLater(t *testing.T) {
 	}
 	if _, ok := l.Hash("done"); !ok {
 		t.Fatal("an earlier line was lost")
+	}
+}
+
+func TestAppendAfterALineCutShortKeepsBothApart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".manifest.sha256")
+	os.WriteFile(path, []byte("0101  ./x/one\n0202  ./x/tw"), 0o644)
+	l, _ := Open(path, filepath.Join(dir, "lock"))
+	if err := l.Append("x/three", []byte{3, 3}); err != nil {
+		t.Fatal(err)
+	}
+	l, _ = Open(path, filepath.Join(dir, "lock"))
+	if _, ok := l.Hash("x/three"); !ok {
+		b, _ := os.ReadFile(path)
+		t.Fatalf("the new line ran into the cut one:\n%s", b)
+	}
+	if err := l.RemoveMany([]string{"x/one", "x/tw"}); err != nil {
+		t.Fatal(err)
+	}
+	l, _ = Open(path, filepath.Join(dir, "lock"))
+	if got := l.Entries(); len(got) != 1 || got[0].Path != "x/three" {
+		t.Fatalf("after removing two: %v", got)
 	}
 }

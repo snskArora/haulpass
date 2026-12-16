@@ -23,7 +23,13 @@ var (
 	good     = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
 )
 
-const bottomH = 10
+// bottomH is the height of the bottom panel: taller when the terminal has the rows for it.
+func (m *Model) bottomH() int {
+	if m.h >= 34 {
+		return 14
+	}
+	return 10
+}
 
 type geometry struct {
 	paneTop, paneH, leftW, rightW, rows int
@@ -31,7 +37,7 @@ type geometry struct {
 
 func (m *Model) geometry() geometry {
 	g := geometry{paneTop: 1}
-	g.paneH = max(m.h-1-1-bottomH, 5)
+	g.paneH = max(m.h-1-1-m.bottomH(), 5)
 	g.leftW = m.w / 2
 	g.rightW = m.w - g.leftW
 	g.rows = max(g.paneH-3, 1)
@@ -62,7 +68,7 @@ func (m *Model) View() string {
 	panes := lipgloss.JoinHorizontal(lipgloss.Top,
 		box(g.leftW, g.paneH, m.focus == localPane, m.localLines(g.leftW-2, g.rows)),
 		box(g.rightW, g.paneH, m.focus == remotePane, m.remoteLines(g.rightW-2, g.rows)))
-	return strings.Join([]string{m.header(), panes, box(m.w, bottomH, false, m.bottomLines(m.w-2)), m.footer()}, "\n")
+	return strings.Join([]string{m.header(), panes, box(m.w, m.bottomH(), false, m.bottomLines(m.w-2)), m.footer()}, "\n")
 }
 
 func (m *Model) header() string {
@@ -83,7 +89,10 @@ func (m *Model) footer() string {
 	if m.notice != "" {
 		return bad.Render(fit(" "+m.notice, m.w))
 	}
-	return dim.Render(fit(" tab pane  space select  c haul  n new folder  p profiles  e settings  x cancel  ? help  q quit", m.w))
+	if m.mouseOff {
+		return picked.Render(fit(" mouse released: drag to select text, copy it as in any terminal; m gives the mouse back to haulpass", m.w))
+	}
+	return dim.Render(fit(" tab pane  space select  c haul  n new folder  p profiles  e settings  x cancel  [ ] log  m copy  ? help  q quit", m.w))
 }
 
 func (m *Model) localLines(w, rows int) []string {
@@ -188,9 +197,19 @@ func (m *Model) bottomLines(w int) []string {
 				tail += "  ETA " + clock(time.Duration(float64(j.total-sent)/rate*float64(time.Second)))
 			}
 		}
-		head := fmt.Sprintf("haul %d -> %s ", j.id, tailFit(m.where(j.dest), 32))
+		head := fmt.Sprintf("haul %d -> %s ", j.id, tailFit(j.at, 32))
 		if waiting > 0 {
 			tail += fmt.Sprintf("  +%d waiting", waiting)
+		}
+		if j.files == 0 {
+			// nothing is planned yet: the sources are being read and compared with what the target lists
+			tail, frac = "  preparing", 0
+			if j.comparing != "" {
+				tail = "  comparing with the target  " + j.comparing
+			}
+			if waiting > 0 {
+				tail += fmt.Sprintf("  +%d waiting", waiting)
+			}
 		}
 		lines = append(lines, fit(head+bar(frac, max(min(w-len(head)-len(tail)-2, 40), 0))+tail, w))
 		for i, p := range j.order {
@@ -209,9 +228,9 @@ func (m *Model) bottomLines(w int) []string {
 			lines = append(lines, fit(fmt.Sprintf("  %s %s %3.0f%%  %s", phase, bar(frac, 12), min(frac, 1)*100, tailFit(p, max(w-36, 10))), w))
 		}
 	}
-	room := bottomH - 2 - len(lines)
-	from := max(len(m.log)-room, 0)
-	for _, l := range m.log[from:] {
+	room := m.bottomH() - 2 - len(lines)
+	var wrapped []string
+	for _, l := range m.log {
 		st := dim
 		switch {
 		case strings.HasPrefix(l, "failed") || strings.Contains(l, " failed:"):
@@ -219,9 +238,21 @@ func (m *Model) bottomLines(w int) []string {
 		case strings.Contains(l, " done:"):
 			st = good
 		}
-		lines = append(lines, st.Render(fit(l, w)))
+		for _, part := range wrap(l, w) {
+			wrapped = append(wrapped, st.Render(part))
+		}
 	}
-	return lines
+	if len(wrapped) <= room {
+		m.logOff = 0
+	}
+	m.logOff = min(m.logOff, max(len(wrapped)-room+1, 0))
+	if m.logOff > 0 && room > 1 {
+		room--
+		end := len(wrapped) - m.logOff
+		lines = append(lines, wrapped[max(end-room, 0):end]...)
+		return append(lines, picked.Render(fit(fmt.Sprintf("  %d newer lines below: ] or wheel down", m.logOff), w)))
+	}
+	return append(lines, wrapped[max(len(wrapped)-room, 0):]...)
 }
 
 func (m *Model) modalView() string {
@@ -299,9 +330,11 @@ func (m *Model) modalView() string {
 			"x               cancel the running haul",
 			"p               switch profile      e   session settings",
 			"r               reread both panes",
+			"[ ]             scroll the log back and forward (or the mouse wheel over it)",
+			"m               release the mouse to select and copy text; m again takes it back",
 			"q               quit", "",
 			"Target marks:  + stamped in the ledger   ? on the target but not in the ledger", "",
-			"A selected folder is hauled into a folder of the same name on the target.",
+			"Everything selected travels as one haul; a folder keeps its name on the target.",
 			"Hauls run one after another.", "", dim.Render("any key closes"))
 	}
 	if m.notice != "" && m.modal != helpModal {

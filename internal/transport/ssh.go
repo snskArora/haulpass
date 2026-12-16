@@ -55,6 +55,31 @@ func (d *SSH) Shell(ctx context.Context) (*Shell, error) {
 	if err != nil {
 		return nil, err
 	}
+	every := d.KeepAlive
+	if every <= 0 {
+		every = 15 * time.Second
+	}
+	// a connection that stops answering is closed, so a command waiting on it fails and does not hang
+	go func() {
+		for {
+			time.Sleep(every)
+			answered := make(chan error, 1)
+			go func() {
+				_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
+				answered <- err
+			}()
+			select {
+			case err := <-answered:
+				if err != nil {
+					c.Close()
+					return
+				}
+			case <-time.After(2 * every):
+				c.Close()
+				return
+			}
+		}
+	}()
 	return &Shell{c}, nil
 }
 

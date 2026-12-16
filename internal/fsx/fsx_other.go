@@ -6,7 +6,10 @@ import (
 	"errors"
 	"math"
 	"os"
+	"time"
 )
+
+func Changed(fi os.FileInfo) time.Time { return fi.ModTime() }
 
 func DropCache(f *os.File) {}
 
@@ -17,3 +20,7 @@ func FreeBytes(path string) (uint64, error) { return math.MaxUint64, nil }
 var ErrLocked = errors.New("locked by another process")
 
 func Lock(f *os.File, wait bool) error { return nil }
+
+func Unlock(f *os.File) {}
+
+func Rotational(path string) bool { return false }

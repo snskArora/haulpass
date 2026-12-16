@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"os"
@@ -138,9 +139,26 @@ func TestRerunSkipsAndChangedSourceIsRefused(t *testing.T) {
 	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
 		t.Fatal(err)
 	}
-	res, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	// a rerun reads the originals to compare them before it skips; that work is reported, and it can be stopped
+	var said, last string
+	res, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, func(e hauler.Event) {
+		switch e.Kind {
+		case hauler.Note:
+			said += e.Message
+		case hauler.Comparing:
+			last = e.Message
+		}
+	})
 	if err != nil || res.Skipped != len(content) || res.Sent != 0 {
 		t.Fatalf("rerun: %+v %v", res, err)
+	}
+	if !strings.Contains(said, "reading the originals here to compare") || !strings.HasPrefix(last, fmt.Sprintf("%d/%d files", len(content), len(content))) {
+		t.Fatalf("the comparison was not reported: note %q, last progress %q", said, last)
+	}
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	if _, err := hauler.Haul(stopped, agent.Local{}, opt, []string{src}, nil); err == nil {
+		t.Fatal("a cancelled haul went through its comparison")
 	}
 	checkTarget(t, root, "sha256", content)
 

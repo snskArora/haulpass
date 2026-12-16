@@ -215,3 +215,15 @@ func TestParseSize(t *testing.T) {
 		}
 	}
 }
+
+func TestListItemsMayHoldCommas(t *testing.T) {
+	list := []string{"films/Crouching Tiger, Hidden Dragon", "*.nfo"}
+	text := JoinList(list)
+	got := SplitList(text)
+	if len(got) != 2 || got[0] != list[0] || got[1] != list[1] {
+		t.Fatalf("%q came back as %q", text, got)
+	}
+	if got = SplitList(" a ,, b "); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("plain list: %q", got)
+	}
+}

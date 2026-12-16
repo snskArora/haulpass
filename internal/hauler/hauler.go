@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,15 +24,18 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/snskArora/haulpass/internal/agent"
+	"github.com/snskArora/haulpass/internal/fsx"
 	"github.com/snskArora/haulpass/internal/hashes"
 	"github.com/snskArora/haulpass/internal/transport"
 	"github.com/snskArora/haulpass/internal/wire"
 )
 
 type Options struct {
-	Version      string
-	Root         string
-	Dest         string
+	Version string
+	Root    string
+	Dest    string
+	// KeepNames makes a source folder land in Dest/<its name>, as a file manager copies it, and not as its bare contents.
+	KeepNames    bool
 	Hash         string
 	Ledger       string
 	Streams      int
@@ -52,6 +56,8 @@ type Options struct {
 	// SkipCompress lists file extensions that are never tested for compression. Nil means DefaultSkip;
 	// an empty list tests every type.
 	SkipCompress []string
+	// Repair makes the target read back every file a rerun would skip; one that no longer matches is replaced.
+	Repair bool
 	// Limit caps the bytes put on the wire per second, over all streams together. Zero is no cap.
 	Limit uint64
 	// SameMachine says the target is this machine, so a source can be checked against its own destination.
@@ -107,10 +113,13 @@ const (
 	Started Kind = "started"
 	Hauling Kind = "hauling"
 	Customs Kind = "customs"
-	Stamped Kind = "stamped"
-	Note    Kind = "note"
-	Warning Kind = "warning"
-	Failed  Kind = "failed"
+	// Comparing reports the check that comes before sending: files the target already lists are read here and
+	// hashed. Bytes of Total are read so far; Message says the same for a person.
+	Comparing Kind = "comparing"
+	Stamped   Kind = "stamped"
+	Note      Kind = "note"
+	Warning   Kind = "warning"
+	Failed    Kind = "failed"
 )
 
 type Event struct {
@@ -279,7 +288,7 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	if _, err := hashes.New(opt.Hash); err != nil {
 		return nil, err
 	}
-	items, warnings, err := collect(sources, opt.Dest)
+	items, warnings, err := collect(sources, opt.Dest, opt.KeepNames)
 	if err != nil {
 		return nil, err
 	}
@@ -330,6 +339,38 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	r.live.Store(1)
 	defer r.closeAll()
 
+	// widen opens the other streams, once
+	var widened sync.Once
+	widen := func() {
+		widened.Do(func() {
+			var dialErr error
+			var dmu sync.Mutex
+			var dwg sync.WaitGroup
+			for i := 1; i < opt.Streams; i++ {
+				dwg.Add(1)
+				go func() {
+					defer dwg.Done()
+					c, err := r.dial(false)
+					if err != nil {
+						dmu.Lock()
+						dialErr = err
+						dmu.Unlock()
+						return
+					}
+					r.live.Add(1)
+					r.pool <- c
+				}()
+			}
+			dwg.Wait()
+			if dialErr != nil {
+				r.emit(Event{Kind: Warning, Message: fmt.Sprintf("running on %d of %d streams: %v", r.live.Load(), opt.Streams, dialErr)})
+			}
+		})
+	}
+	if opt.Repair {
+		// a repair has the target read its copies back during planning; with every stream open it reads several at once
+		widen()
+	}
 	todo, err := r.plan(items, res)
 	if err != nil {
 		return res, err
@@ -341,28 +382,7 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 		return res, nil
 	}
 
-	var dialErr error
-	var dmu sync.Mutex
-	var dwg sync.WaitGroup
-	for i := 1; i < opt.Streams; i++ {
-		dwg.Add(1)
-		go func() {
-			defer dwg.Done()
-			c, err := r.dial(false)
-			if err != nil {
-				dmu.Lock()
-				dialErr = err
-				dmu.Unlock()
-				return
-			}
-			r.live.Add(1)
-			r.pool <- c
-		}()
-	}
-	dwg.Wait()
-	if dialErr != nil {
-		r.emit(Event{Kind: Warning, Message: fmt.Sprintf("running on %d of %d streams: %v", r.live.Load(), opt.Streams, dialErr)})
-	}
+	widen()
 
 	per := int64(opt.ChunkSize)
 	if comp != nil {
@@ -498,7 +518,7 @@ func (r *run) buffer() ([]byte, error) {
 	}
 }
 
-func collect(sources []string, dest string) ([]item, []string, error) {
+func collect(sources []string, dest string, keepNames bool) ([]item, []string, error) {
 	dest = strings.Trim(filepath.ToSlash(dest), "/")
 	var items []item
 	var warnings []string
@@ -552,6 +572,9 @@ func collect(sources []string, dest string) ([]item, []string, error) {
 			if err != nil {
 				return err
 			}
+			if keepNames {
+				sub = filepath.Join(base, sub)
+			}
 			return add(p, sub, fi)
 		})
 		if err != nil {
@@ -582,7 +605,7 @@ func (r *run) dial(control bool) (*conn, error) {
 		return nil, err
 	}
 	if control && hello.Version != r.opt.Version {
-		r.emit(Event{Kind: Warning, Message: fmt.Sprintf("the target runs haulpass %q, this is %q", hello.Version, r.opt.Version)})
+		r.emit(Event{Kind: Warning, Message: fmt.Sprintf("the target runs another haulpass build (%s there, %s here): \"haulpass agent upgrade\" brings it in step", hello.Version, r.opt.Version)})
 	}
 	r.track(c)
 	return c, nil
@@ -714,26 +737,110 @@ func (r *run) plan(items []item, res *Result) ([]item, error) {
 	for _, e := range pre.Existing {
 		existing[e.Path] = e
 	}
+	// Files the target already lists are compared before anything is sent: the source is hashed here, and for a
+	// repair the target reads its copy back. Both are done for several files at once.
+	type verdict struct {
+		same, damaged bool
+		err           error
+	}
+	verdicts := make([]verdict, len(items))
+	var compare []int
+	var compareBytes uint64
+	for i, it := range items {
+		if e := existing[it.rel]; e != nil && e.LedgerHash != nil && e.CollidesWith == "" {
+			compare = append(compare, i)
+			compareBytes += it.size
+		}
+	}
+	// several readers at once help on an SSD and hurt on a spinning disk, where they make the head jump
+	workers := min(max(runtime.NumCPU(), 2), 8)
+	if len(compare) > 0 {
+		if fsx.Rotational(items[compare[0]].src) {
+			workers = 1
+		}
+		r.emit(Event{Kind: Note, Message: fmt.Sprintf("the target already lists %d of %d files: reading the originals here to compare them (%s) before anything is sent",
+			len(compare), len(items), sizeText(compareBytes))})
+	}
+	var (
+		cmu       sync.Mutex
+		readBytes uint64
+		compared  int
+		began     = time.Now()
+		shown     time.Time
+	)
+	// called with cmu held
+	report := func(path string, force bool) {
+		if !force && time.Since(shown) < 250*time.Millisecond {
+			return
+		}
+		shown = time.Now()
+		msg := fmt.Sprintf("%d/%d files  %s of %s", compared, len(compare), sizeText(readBytes), sizeText(compareBytes))
+		if secs := time.Since(began).Seconds(); secs >= 1 {
+			msg += fmt.Sprintf("  %s/s", sizeText(uint64(float64(readBytes)/secs)))
+		}
+		r.emit(Event{Kind: Comparing, Path: path, Bytes: readBytes, Total: compareBytes, Message: msg})
+	}
+	queue := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range queue {
+				it, e := items[i], existing[items[i].rel]
+				sum, err := hashFileCtx(r.ctx, it.src, r.opt.Hash, func(n uint64) {
+					cmu.Lock()
+					readBytes += n
+					report(it.rel, false)
+					cmu.Unlock()
+				})
+				cmu.Lock()
+				compared++
+				report(it.rel, compared == len(compare))
+				cmu.Unlock()
+				if err != nil {
+					verdicts[i].err = err
+					continue
+				}
+				v := verdict{same: bytes.Equal(sum, e.LedgerHash)}
+				v.damaged = v.same && e.OnDisk && r.opt.Repair && !r.intact(it, e.LedgerHash)
+				verdicts[i] = v
+			}
+		}()
+	}
+feed:
+	for _, i := range compare {
+		select {
+		case queue <- i:
+		case <-r.ctx.Done():
+			break feed
+		}
+	}
+	close(queue)
+	wg.Wait()
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
 	var todo []item
 	var conflicts []string
-	for _, it := range items {
+	for i, it := range items {
 		e := existing[it.rel]
 		if e == nil {
 			todo = append(todo, it)
 			continue
 		}
-		it.resume = e.HasPart
-		same := false
-		if e.LedgerHash != nil && e.CollidesWith == "" {
-			sum, err := hashFile(it.src, r.opt.Hash)
-			if err != nil {
-				return nil, err
-			}
-			same = bytes.Equal(sum, e.LedgerHash)
+		if verdicts[i].err != nil {
+			return nil, verdicts[i].err
 		}
+		it.resume = e.HasPart
+		same := verdicts[i].same
 		switch {
 		case e.CollidesWith != "":
 			conflicts = append(conflicts, fmt.Sprintf("%s (differs only by case from %s)", it.rel, e.CollidesWith))
+		case verdicts[i].damaged:
+			r.emit(Event{Kind: Note, Path: it.rel, Message: "damaged on the target; sending it again"})
+			it.replace = true
+			todo = append(todo, it)
 		case same && e.OnDisk:
 			res.Skipped++
 			need -= it.size
@@ -763,7 +870,32 @@ func (r *run) plan(items []item, res *Result) ([]item, error) {
 	return todo, nil
 }
 
+// intact asks the target to read the file back. A target that cannot answer counts as intact: repair never
+// replaces a file on a guess.
+func (r *run) intact(it item, sum []byte) bool {
+	same := true
+	_ = r.withConn(func(c *conn) error {
+		reply, err := as[*wire.CheckReply](c.call(&wire.Check{Path: it.rel, Hash: sum}, nil,
+			func(p *wire.Progress) { r.emit(Event{Kind: Customs, Path: it.rel, Bytes: p.Bytes, Total: it.size}) }))
+		if err != nil {
+			if _, refused := err.(*RemoteError); refused {
+				r.emit(Event{Kind: Warning, Path: it.rel, Message: "could not be checked: " + err.Error()})
+				return nil
+			}
+			return err
+		}
+		same = reply.Same
+		return nil
+	})
+	return same
+}
+
 func hashFile(name, algo string) ([]byte, error) {
+	return hashFileCtx(context.Background(), name, algo, nil)
+}
+
+// hashFileCtx hashes a file, tells read how many bytes each block had, and stops when the context ends.
+func hashFileCtx(ctx context.Context, name, algo string, read func(uint64)) ([]byte, error) {
 	h, err := hashes.New(algo)
 	if err != nil {
 		return nil, err
@@ -773,10 +905,35 @@ func hashFile(name, algo string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	if _, err := io.CopyBuffer(h, f, make([]byte, 1<<20)); err != nil {
-		return nil, err
+	buf := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if read != nil && n > 0 {
+			read(uint64(n))
+		}
+		if err == io.EOF {
+			return h.Sum(nil), nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return h.Sum(nil), nil
+}
+
+func sizeText(n uint64) string {
+	for _, u := range []struct {
+		suffix string
+		mult   uint64
+	}{{"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}} {
+		if n >= u.mult {
+			return fmt.Sprintf("%.1f %s", float64(n)/float64(u.mult), u.suffix)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
 }
 
 // sendChunks reads the source once, hashing it while its chunks go out, and returns the whole-file hash.
@@ -968,24 +1125,54 @@ func Manifest(ctx context.Context, sources []string, dest, hash string, each fun
 	if _, err := hashes.New(hash); err != nil {
 		return nil, err
 	}
-	items, _, err := collect(sources, dest)
+	items, _, err := collect(sources, dest, false)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Original, 0, len(items))
-	for _, it := range items {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	out := make([]Original, len(items))
+	var (
+		mu    sync.Mutex
+		first error
+		wg    sync.WaitGroup
+		queue = make(chan int)
+	)
+	for range min(max(runtime.NumCPU(), 2), 8) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range queue {
+				it := items[i]
+				sum, err := hashFile(it.src, hash)
+				mu.Lock()
+				switch {
+				case err != nil && first == nil:
+					first = err
+				case err == nil:
+					out[i] = Original{Src: it.src, Rel: it.rel, Size: it.size, Sum: sum}
+					if each != nil {
+						each(out[i])
+					}
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for i := range items {
+		mu.Lock()
+		stop := first != nil
+		mu.Unlock()
+		if stop || ctx.Err() != nil {
+			break
 		}
-		sum, err := hashFile(it.src, hash)
-		if err != nil {
-			return nil, err
-		}
-		o := Original{Src: it.src, Rel: it.rel, Size: it.size, Sum: sum}
-		if each != nil {
-			each(o)
-		}
-		out = append(out, o)
+		queue <- i
+	}
+	close(queue)
+	wg.Wait()
+	if first == nil {
+		first = ctx.Err()
+	}
+	if first != nil {
+		return nil, first
 	}
 	return out, nil
 }

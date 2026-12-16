@@ -35,6 +35,8 @@ level_max = 12
 batch_below = "5MiB"
 compress_above = "64MiB"
 trash_days = 5
+# limit = "20MiB"                 # bandwidth cap per second, all streams together
+# no_compress = ["mkv", "zip"]    # replaces the built-in list of types never test-compressed; ["none"] tests all
 
 # A profile is a set of configs. Its keys may be written here, or in a standalone file named by
 # "file" (an absolute path). When both are present, the file wins.
@@ -46,6 +48,19 @@ hash = "sha256"        # sha256, xxh3-128 or blake3
 min_free = "50GiB"
 require_paths = []
 # file = "/home/me/somewhere/library.toml"
+# verify_days = 30                # housekeeping verifies the library when the last check is older; unset: never
+# housekeeping = "daily"          # when the timer from "agent install --timer" runs (systemd calendar time)
+# after_haul = "notify-send haulpass \"$HAULPASS_STAMPED files stamped\""
+# plugins = ["/home/me/.local/lib/haulpass/jellyfin.so"]
+
+# What "customs --scan" walks when it looks for files the ledger does not know.
+# [profile.library.scan]
+# docks = ["films", "shows"]            # only these folders below the root; empty: the whole root
+# embargos = [".Trash-1000", "*.nfo"]   # left out: paths below the root, or names with * and ?; empty: nothing
+
+# Each plugin reads its own section.
+# [profile.library.plugin.jellyfin]
+# url = "http://host:8096"
 `
 
 func writeAtomic(path string, data []byte) error {

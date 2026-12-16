@@ -49,7 +49,7 @@ On the target side `+` is a stamped file and `?` is a file the ledger does not k
 | Verify one folder | `haulpass customs --path videos/trip` |
 | Also list files the ledger does not know | `haulpass customs --scan` |
 | Adopt files copied another way, proven against the originals | `haulpass import -d videos/trip -s ~/trip` |
-| Fix a damaged or missing file | haul it again with `--overwrite` |
+| Fix damaged or missing files | `haulpass haul --repair -d videos/trip -s ~/trip` |
 | Check the ledger by hand, on the target (sha256 profiles) | `cd <root> && sha256sum -c --quiet .manifest.sha256` |
 
 ## Keeping the target tidy
@@ -57,8 +57,21 @@ On the target side `+` is a stamped file and `?` is a file the ledger does not k
 | Do | Command |
 |---|---|
 | Purge old trash and abandoned part files now | `haulpass housekeeping` |
+| Move the ledger to another hash | `haulpass ledger migrate --new-hash xxh3-128`, then set `hash` in the profile |
+| Read what haulpass said earlier | `less ~/.local/state/haulpass/haulpass.log` (last 70000 lines; `tail -f` follows it) |
+| Copy text out of the TUI | press `m`, select with the mouse, press `m` again |
 | Let the target do it on a schedule | `haulpass agent install --profile lab --timer` |
 | Upgrade haulpass on the target | `haulpass agent upgrade` |
+
+## Plugins
+
+| Do | Command or setting |
+|---|---|
+| Run a command after each haul | `after_haul = "..."` in the profile, or `--after-haul "..."` |
+| Build a run-time plugin | in the plugin's own source folder: `haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so` |
+| Use it | `plugins = ["/home/<you>/.local/lib/haulpass/jellyfin.so"]` and a `[profile.<name>.plugin.jellyfin]` section with `url` |
+| Give the API key without being asked | `HAULPASS_JELLYFIN_API_KEY=... haulpass haul ...` |
+| What this binary supports | `haulpass plugin list` |
 
 ## Profiles
 
@@ -85,6 +98,8 @@ Every config key is also a flag (`streams` is `--streams`) that overrides the pr
 | `min_free` | 0 | space that must stay free on the target |
 | `require_paths` | none | paths that must exist on the target, for example pool branch markers |
 | `trash_days` | 5 | how long a replaced file stays in the trash |
+| `[scan]` `docks` | whole root | the only folders `customs --scan` walks for untracked files |
+| `[scan]` `embargos` | none | files and folders the scan leaves out: paths below the root, or names with `*` and `?` |
 | `verify_days` | off | housekeeping verifies the library when the last check is older |
 
 ## Reading the output

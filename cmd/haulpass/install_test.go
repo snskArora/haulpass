@@ -19,7 +19,7 @@ import (
 )
 
 // shellServer is an SSH server that runs each command with sh in home, as a login on a real target would.
-func shellServer(t *testing.T, home string) *transport.SSH {
+func shellServer(t *testing.T, home string) (*transport.SSH, ssh.PublicKey) {
 	t.Helper()
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	signer, err := ssh.NewSignerFromKey(priv)
@@ -84,12 +84,13 @@ func shellServer(t *testing.T, home string) *transport.SSH {
 		}
 	}()
 	return &transport.SSH{Addr: ln.Addr().String(), User: "u", HostKey: ssh.FixedHostKey(signer.PublicKey()),
-		Auth: transport.PasswordAuth(func() (string, error) { return "pw", nil })}
+		Auth: transport.PasswordAuth(func() (string, error) { return "pw", nil })}, signer.PublicKey()
 }
 
 func TestAgentInstallUpgradeAndRefusal(t *testing.T) {
 	home := t.TempDir()
-	sh, err := shellServer(t, home).Shell(context.Background())
+	d, _ := shellServer(t, home)
+	sh, err := d.Shell(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,8 +104,8 @@ func TestSelectAndHaulFilesAndAFolder(t *testing.T) {
 		t.Fatalf("new folder not opened: rel=%q", m.rel)
 	}
 	key(m, "c")
-	if len(m.jobs) != 2 {
-		t.Fatalf("want one haul for the folder and one for the file, got %d", len(m.jobs))
+	if len(m.jobs) != 1 || len(m.jobs[0].stamped) != 3 {
+		t.Fatalf("want the whole selection as one haul, got %d hauls", len(m.jobs))
 	}
 	for _, j := range m.jobs {
 		if j.state != finished {
@@ -254,4 +255,93 @@ func stripANSI(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func TestConflictPromptWaitsForAnOpenDialogAndQueuedHaulKeepsItsTarget(t *testing.T) {
+	m, src, root := start(t)
+	m.ll.cursor = 1
+	key(m, " ", "c")
+	os.WriteFile(filepath.Join(src, "loose.txt"), []byte("changed"), 0o644)
+	key(m, "?")
+	j := &job{id: 99, state: running, dest: "", at: root, sources: []string{filepath.Join(src, "loose.txt")},
+		dialer: m.dialer, opt: m.opt, settings: m.settings}
+	m.jobs = append(m.jobs, j)
+	m.Update(jobMsg{j, []any{jobDone{nil, &hauler.ConflictError{Paths: []string{"loose.txt (different content)"}}}}})
+	if m.modal != helpModal {
+		t.Fatal("the conflict prompt replaced a dialog the user had open")
+	}
+	key(m, "x")
+	if m.modal != conflictModal || m.conflict != j {
+		t.Fatal("the conflict prompt did not appear once the dialog closed")
+	}
+	// the haul was queued for this root; changing the session's root must not redirect it
+	other := t.TempDir()
+	m.settings.Root = &other
+	key(m, "y")
+	if read(t, root, "loose.txt") != "changed" {
+		t.Fatal("the haul did not go where it was queued for")
+	}
+	if _, err := os.Stat(filepath.Join(other, "loose.txt")); err == nil {
+		t.Fatal("the haul followed a later change of settings")
+	}
+}
+
+func TestMissingDestinationFolderIsANewFolder(t *testing.T) {
+	m, _, root := start(t)
+	m.rel = "not/there/yet"
+	pump(m, m.listRemote())
+	if m.remoteErr != nil || !strings.Contains(m.View(), "new folder") {
+		t.Fatalf("a destination that does not exist yet is shown as an error: %v", m.remoteErr)
+	}
+	m.ll.cursor = 1
+	key(m, " ", "c")
+	if read(t, root, "not", "there", "yet", "loose.txt") != "loose" {
+		t.Fatal("the haul into the new folder did not land")
+	}
+}
+
+func TestLogWrapsAndScrolls(t *testing.T) {
+	m := New(Deps{StartDir: t.TempDir()})
+	m.w, m.h = 80, 30
+	long := "warning  " + strings.Repeat("x", 200) + " END"
+	for i := 0; i < 20; i++ {
+		m.say(fmt.Sprintf("line %d", i))
+	}
+	m.say(long)
+	out := strings.Join(m.bottomLines(78), "\n")
+	if !strings.Contains(out, "END") || strings.Count(out, "x") != 200 {
+		t.Fatalf("long line is cut:\n%s", out)
+	}
+	if strings.Contains(out, "line 3") {
+		t.Fatalf("old lines shown without scrolling:\n%s", out)
+	}
+	m.scrollLog(1000)
+	out = strings.Join(m.bottomLines(78), "\n")
+	if !strings.Contains(out, "line 0") || !strings.Contains(out, "newer lines below") {
+		t.Fatalf("scrolled to the top, first line missing:\n%s", out)
+	}
+	m.scrollLog(-1000)
+	if out = strings.Join(m.bottomLines(78), "\n"); !strings.Contains(out, "END") {
+		t.Fatalf("back at the end:\n%s", out)
+	}
+}
+
+func TestTallerLogOnATallTerminalAndTheMouseCanBeReleased(t *testing.T) {
+	var kept []string
+	m := New(Deps{StartDir: t.TempDir(), Log: func(l string) { kept = append(kept, l) }})
+	m.w, m.h = 100, 40
+	if short := (&Model{h: 24}).bottomH(); m.bottomH() <= short {
+		t.Fatalf("log panel on 40 rows is %d high, on 24 rows %d", m.bottomH(), short)
+	}
+	m.say("one line")
+	if len(kept) != 1 || kept[0] != "one line" {
+		t.Fatalf("log lines handed on: %q", kept)
+	}
+	key(m, "m")
+	if !m.mouseOff || !strings.Contains(m.footer(), "mouse released") {
+		t.Fatal("m did not release the mouse")
+	}
+	if key(m, "m"); m.mouseOff {
+		t.Fatal("m did not take the mouse back")
+	}
 }
