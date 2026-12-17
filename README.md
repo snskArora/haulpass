@@ -4,7 +4,7 @@ File sync with a customs desk. Haul -> verify -> record. No pass, no stamp.
 
 Verified file transfer to servers you own, with a terminal UI: files are hauled to the target, read back from its disk at customs, and only those that pass are stamped into the ledger.
 
-**Status: early.** Hauling, the TUI, verify, import, housekeeping, doctor and agent install work. Plugins work (a built-in hook, and run-time `.so` plugins kept in their own repositories); the target-side plugins and a few extras from the v1 list are not built yet. [CHEATSHEET.md](CHEATSHEET.md) has the commands on one page. [wiki.md](wiki.md) has the full design and says what exists.
+**Status: v1.0.** Tested on Linux amd64. The release also carries Linux arm64, macOS and Windows binaries, which compile and have not been run. [CHEATSHEET.md](CHEATSHEET.md) has the commands on one page. [wiki.md](wiki.md) is the full documentation.
 
 ## Why another transfer tool
 
@@ -22,20 +22,33 @@ The server side is the same binary, started over your existing SSH login. There 
 
 | Area | What |
 |---|---|
-| Transfer | parallel SSH connections (password or key), chunked large files, resume per chunk, auto-reconnect, bandwidth limit, path probe that sets the stream count |
-| Integrity | one read of the source, read-back verify on the target after dropping the page cache, write-once ledger, choice of sha256 (default), xxh3-128 or BLAKE3 per profile |
+| Transfer | parallel SSH connections (password login), chunked large files, resume per chunk, auto-reconnect, bandwidth limit |
+| Integrity | one read of the source, read-back verify on the target after dropping the page cache, write-once ledger, choice of sha256 (default), xxh3-128 or BLAKE3 per profile, ledger migration between them, `--repair` for copies that went bad |
 | Compression | zstd, in memory only (no temporary files), tested per large file, small files batched and compressed together, automatic off on fast links |
-| Safety | conflicts refused, one-shot overwrite switch, trash with retention (default 5 days), warning when the same content already exists elsewhere |
-| TUI | multi-select file picker, remote browser, queue, dry run, live progress, profile switcher, session-only setting changes |
+| Safety | conflicts held back while the rest of the haul goes through, one-shot overwrite switch, trash with retention (default 5 days), warning when the same content already exists elsewhere |
+| TUI | multi-select file picker, remote browser, queue, live progress, profile switcher, session-only setting changes |
 | Files added another way | on-demand scan for untracked and missing files, import after proof against the original |
 | `verify` | checks every file against the ledger, on demand; a schedule can be enabled per profile |
-| Agent | embedded in the client, installed over SSH to one or many targets, optional systemd user timer for housekeeping (trash purge, scheduled verify when enabled) |
+| Agent | the same binary as the client, installed over SSH to one or many targets, optional systemd user timer for housekeeping (trash purge, scheduled verify when enabled) |
 | Config | one file, several profiles over a shared base, interactive `config create` and `config update` |
-| Plugins | built-in hook, compile-time Go packages, run-time `.so` on Linux and macOS, plus declarative hooks |
-| Extras | `doctor`, headless mode with machine-readable events, transfer receipts, metrics for node-exporter, optional `ffprobe` check of sources |
-| Releases | Linux, macOS and Windows binaries |
+| Plugins | `after_haul` hook in the config, compile-time Go packages, run-time `.so` on Linux and macOS |
+| Extras | `doctor`, dry run, headless mode with machine-readable events, a log file |
+| Releases | Linux, macOS and Windows binaries, and a Linux amd64 build that can load run-time plugins |
 
 ## v2
+
+| Area | What |
+|---|---|
+| SSH key login | keys, also with a passphrase, beside the password login |
+| Path probe | measures the path to the target and sets the stream count |
+| Receipts | a log on both ends of what was sent, when, and how it was verified |
+| Metrics | for node-exporter |
+| `ffprobe` check | optional check of media sources before they are sent |
+| Embedded agent builds | each release binary carries the Linux agent builds, so client and agent match from any client platform |
+| Target-side plugins | mergerfs (pool awareness), btrfs (disk health), preflight checks |
+| Ledger formats | other ledger layouts, as plugins |
+
+## v3
 
 | Area | What |
 |---|---|
@@ -48,6 +61,8 @@ The server side is the same binary, started over your existing SSH login. There 
 
 ## Build and try
 
+Binaries are on the [releases page](https://github.com/snskArora/haulpass/releases). Or build it:
+
 ```bash
 go build -o haulpass ./cmd/haulpass
 ./haulpass haul --to local --root /srv/library -d "videos/trip" -s ~/trip
@@ -55,6 +70,8 @@ go build -o haulpass ./cmd/haulpass
 ```
 
 `--to local` targets a folder on the same machine. A remote target needs haulpass on it too: `./haulpass agent install --to user@host` puts it at `~/.local/bin/haulpass` and later upgrades it.
+
+Sources are always on the machine haulpass runs on. For sources on a remote machine, run haulpass there: see [Sources on another machine](wiki.md#sources-on-another-machine).
 
 With a profile, the settings live in the config file:
 
@@ -67,14 +84,14 @@ With a profile, the settings live in the config file:
 | Command | What |
 |---|---|
 | `haulpass` or `haulpass tui` | the full-screen interface: local files left, target right, queue below. `?` lists the keys |
-| `haul` | send, check at customs, stamp. `--dry-run`, `--overwrite`, `--repair`, `--json` |
+| `haul` | send, check at customs, stamp. Files already on the target are compared while the others travel. `--dry-run`, `--overwrite`, `--repair`, `--json` |
 | `agent install` (alias `upgrade`) | copy this binary to one or more targets, checked before it replaces the old one |
 | `customs` (alias `verify`) | check the target's files against the ledger; `--scan` lists files the ledger does not know |
 | `import` | stamp files copied another way, after proof against the originals |
 | `housekeeping` | purge old trash and abandoned part files; verify when due |
 | `doctor` | check that a target is ready |
 | `plugin list`, `plugin build` | what is built in, and build a run-time plugin |
-| `ledger migrate` | move the ledger to another hash, checking every file against its old hash first |
+| `ledger migrate` | move the ledger to another hash, checking every file against its old hash first; runs as a job on the target |
 | `config create`, `update`, `list`, `show`, `use`, `example`, `path` | profiles |
 
 `go test ./...` runs the tests.

@@ -1,22 +1,24 @@
 # haulpass wiki
 
-The full design of v1. The section "What exists today" says how much of it is built.
+The full documentation of v1. Anything marked as planned belongs to a later version: the roadmap is in the [README](README.md).
 
 ## What exists today
 
-Built and tested (2026-12-14), all from the command line:
+Built and tested (state of 2026-12-17):
 
 | Area | State |
 |---|---|
 | `haulpass`, `haulpass tui` | the TUI: two panes (local, target), multi-select, new target folders, a queue of hauls, overall and per-file progress, conflict prompt, profile switcher, session-only settings, mouse. See [The TUI](#the-tui). |
 | `haulpass agent install` (alias `upgrade`) | puts this binary on one or more targets over SSH and replaces an older copy; see [Agent](#agent) |
 | Plugins | `after_haul` hook, compile-time plugins, run-time `.so` plugins; a Jellyfin library refresh exists as a `.so` in another repository. `haulpass plugin list`, `haulpass plugin build`. See [Plugins](#plugins). |
-| `haulpass customs` (alias `verify`) | reads every ledger file back on the target and compares hashes; `--scan` adds files the ledger does not know; `--path` narrows it |
+| `haulpass customs` (alias `verify`) | reads every ledger file back on the target, several at a time, and compares hashes; `--scan` adds files the ledger does not know, narrowed by the profile's `[scan]` section; `--path` narrows it |
 | `haulpass import` | stamps files that reached the target another way, each proven equal to its original |
 | `haulpass housekeeping` | trash purge, stale part files, verify when due; `agent install --timer` schedules it on the target |
 | `haulpass doctor` | connection, agent version, root, required paths, free space, ledger, last verify |
 | `haulpass haul --repair` | the target reads back files it already has and replaces any that no longer match the original |
-| `haulpass haul` (alias `send`) | plan, preflight (required paths, free space, conflicts, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp |
+| `haulpass haul` (alias `send`) | preflight (required paths, free space, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp. Files the target does not have start travelling at once; files its ledger already lists are compared in the background and join, are skipped, or are held back as conflicts |
+| `haulpass ledger migrate` | moves a ledger to another hash as a job on the target that survives a dropped connection; see [Changing the hash](#changing-the-hash) |
+| Log file | what haulpass prints is also kept in a text file capped at 70000 lines; see [The log file](#the-log-file) |
 | Hashes | sha256, xxh3-128, BLAKE3, each checked against its reference answer |
 | Targets | SSH with a password asked once, or `local` for a folder on the same machine |
 | Compression | zstd in memory, `auto`, `on` or `off`; large files tested chunk by chunk; `auto` moves the effort by measured throughput |
@@ -24,19 +26,23 @@ Built and tested (2026-12-14), all from the command line:
 | Recovery | a chunk damaged in transit is resent; a dropped or stalled connection is replaced; a file that fails customs is sent again once and never stamped if it fails twice |
 | Resume | an interrupted transfer leaves part files; the next run keeps every chunk that is already right |
 | Interrupted stamp | the ledger line is written before the file is renamed into place, so a file the ledger lists but the target lacks is completed or restored by the next run |
-| Overwrite | refused unless `--overwrite` is given for that run; the old copy goes to the trash (default 5 days), purged when a transfer starts |
+| Overwrite | a file whose path exists with other content is held back unless `--overwrite` is given for that run, while the rest of the haul goes through; the old copy goes to the trash (default 5 days), purged when a transfer starts |
 | Config | one TOML file with a base and profiles, standalone profile files, `config create/update/list/show/use/example/path` |
 | Output | a progress bar over the whole haul by bytes with `(x/y files) (a/b size)`, rate and ETA; a closing line with bytes sent, bytes on the wire and the compression effort; `--dry-run`; `--json` with a closing summary line |
-| Locking | one transfer per root at a time |
+| Locking | one transfer per root at a time; a ledger migration and housekeeping hold the same lock |
 
-Not built yet: the plugins that run on the target (mergerfs, btrfs) and ledger formats, the path probe that sets the stream count, transfer receipts, metrics for node-exporter, the `ffprobe` check of sources, SSH key login, and agent builds for other platforms embedded in the release.
+Not in v1, planned for v2: SSH key login, the path probe that sets the stream count, transfer receipts, metrics for node-exporter, the `ffprobe` check of sources, agent builds for other platforms embedded in the release, the plugins that run on the target (mergerfs, btrfs) and ledger formats.
 
 Known limits of what exists:
 
-- The binary has to be copied to the target by hand.
-- Part files of a transfer that is never retried stay on the target until housekeeping exists.
-- Not yet run against a real OpenSSH server or a mergerfs pool; the SSH path is tested against an SSH server inside the tests.
+- SSH login is by password (or keyboard-interactive) only; key login is planned for v2.
+- Sources are always on the machine haulpass runs on. See [Sources on another machine](#sources-on-another-machine).
+- A rerun reads every source the target already lists, to prove it equal. Size and modification time alone are never trusted.
+- The number of readers for that comparison follows what the kernel reports for the disk of the first file compared: one for a spinning disk, up to 8 otherwise. A USB adapter that reports an SSD as spinning gets one reader; a selection spread over both kinds of disk follows its first file.
+- `customs`, `import` and `housekeeping` on an SSH target end with their connection. Only `ledger migrate` runs as a job that survives a drop.
+- A run-time plugin and the haulpass that loads it have to be built from the same source, with the same Go version and flags. The release does not ship plugins, and a plugin for its `linux-amd64-plugins` archive has to be compiled inside a haulpass checkout: see [Run-time plugins](#run-time-plugins).
 - A login script on the target that prints text for non-interactive logins breaks the protocol; haulpass says so when it happens.
+- Tested on Linux amd64 only. The release also carries Linux arm64, macOS and Windows binaries; they compile and have not been run.
 
 ## Terms
 
@@ -56,17 +62,35 @@ Known limits of what exists:
 
 ## Architecture
 
-One engine, several front ends. The TUI and headless mode call the same engine; a browser GUI is planned for v2 on the same base.
+One engine, several front ends. The TUI and headless mode call the same engine; a browser GUI is planned for v3 on the same base.
 
-The client opens SSH connections with Go's SSH library. Password and passphrase-protected key logins are supported; the secret is asked once, kept in memory, reused for every connection of the session and never written to disk. Host keys are checked against `known_hosts`.
+The client opens SSH connections with Go's SSH library. The password is asked once, kept in memory, reused for every connection of the session and never written to disk. Key login (also with a passphrase) is planned for v2. Host keys are checked against `known_hosts`; a host that is not in it is refused unless `--accept-new-host-key` is given, which records the key.
 
 There is no daemon and no listening port. Authentication and encryption are SSH's.
 
-Endpoints are symmetric in the engine: any endpoint, local or agent, can send and receive. v1 only exposes workstation -> target; pull and multi-target in v2 need no protocol change.
+The design keeps endpoints symmetric, so pull and several targets (v3) need no protocol change. What is built sends one way only: from the machine haulpass runs on to the target. The agent cannot act as a sending side yet.
+
+### Sources on another machine
+
+haulpass cannot be told "from machine A to machine B" while it runs on a third machine; that is the v3 item "Remote to remote". Until then, run haulpass on the machine that holds the sources. A machine that had `agent install` already has the binary at `~/.local/bin/haulpass`, and it is the full program, not only an agent.
+
+| Case | How |
+|---|---|
+| Two folders or disks on the same remote machine | log in there and haul to a `local` target: `ssh -t user@A '~/.local/bin/haulpass haul --to local --root /srv/library -d videos/trip -s /mnt/usb/trip'` |
+| From machine A to machine B | log in to A and haul to B: `ssh -t user@A '~/.local/bin/haulpass haul --to user@B --root /srv/library -d videos/trip -s /data/trip'`. The data goes from A to B directly. |
+
+| Point | Note |
+|---|---|
+| `-t` | gives the remote haulpass a terminal, which it needs to ask for B's password. The TUI works the same way: `ssh -t user@A '~/.local/bin/haulpass tui --to ... --root ...'`. |
+| Settings | the config file of your workstation is not on A. Give `--to` and `--root` (and anything else) as flags, or create a profile on A. |
+| Host key | A must know B: connect once from A with `ssh`, or pass `--accept-new-host-key`. |
+| Agent | B needs haulpass too. From A: `~/.local/bin/haulpass agent install --to user@B`. |
+| A dropped login | the haul on A ends with your SSH session. Run it inside `tmux` or `screen` on A to keep it going; a rerun resumes either way. |
+| Plugins and the log file | are those of A: a `.so` on the workstation is not loaded, and the log is A's `~/.local/state/haulpass/haulpass.log`. |
 
 ## Protocol
 
-The protocol assumes only a set of reliable byte streams, so the transport can be swapped. v1 uses one SSH connection per stream; QUIC is planned as an option in v2.
+The protocol assumes only a set of reliable byte streams, so the transport can be swapped. v1 uses one SSH connection per stream; QUIC is planned as an option in v3.
 
 Why several TCP connections and not one: a lost packet stalls only the chunk on its own connection while the others keep flowing.
 
@@ -82,7 +106,7 @@ Every frame has three parts:
 
 1. **Connect.** One SSH connection starts the agent and takes the root's lock. Both sides exchange protocol and program versions.
 2. **Preflight.** The client sends the destination and the file list. The agent answers with required paths, free space, existing paths, ledger entries and leftover part files. Files the target does not have start travelling at once. Files its ledger already lists are compared in the background while the others travel: each original is read and hashed here, and it is skipped (same content), sent (the target lost its copy), or held back as a conflict (other content). A haul with a conflict still hauls everything else; the conflicts are listed at the end and nothing of theirs is touched on the target. Free space is checked for the first set before a byte moves, and for each later file as it joins; one that no longer fits is refused on its own.
-3. **Data connections.** More SSH connections are opened, up to `streams`. (The path probe that will pick the count is not built yet.)
+3. **Data connections.** More SSH connections are opened, up to `streams`. (The path probe that will pick the count is planned for v2.)
 4. **Chunks.** Large files are cut into chunks and written at their offsets into a hidden `.part` file beside the destination. Each chunk frame names its file and offset, so any connection can carry any chunk. When a part file is left from an earlier run, the client first asks whether a chunk is already there and right.
 5. **Batches.** Small files travel many to a frame.
 6. **One read.** The client reads each source file once, computing the whole-file hash as chunks leave.
@@ -132,16 +156,13 @@ An overwritten file moves to `<root>/.haulpass/trash/`. Retention is `trash_days
 
 An on-demand scan (never automatic) lists untracked files (on disk, not in the ledger) and missing files (in the ledger, gone from disk).
 
-Importing an untracked file runs automatic checks: readable end to end, owner and modes, legal name, non-zero size, not still being written, duplicates, and optionally `ffprobe`. It then requires proof against the original, by content only (name and path need not match):
+Importing requires proof against the original. What is built: `haulpass import -d <folder> -s <originals>` maps the originals to paths on the target exactly as `haul` does, hashes each original here, and the target stamps the copy at that path only when its read-back hash is equal. A file with no original cannot be imported and stays listed as untracked.
 
-- the original picked on the workstation, hashed and compared by haulpass, or
-- "original on another device?", which shows how to compute the hash there and takes the result.
-
-A file with no original cannot be imported and stays listed as untracked.
+Designed and not built: matching by content when name or path differ, taking a hash computed on another device, and extra checks before import (owner and modes, not still being written, optionally `ffprobe`).
 
 ### verify
 
-`haulpass verify` checks every file against the ledger, with one worker per disk where a plugin can tell which disk holds a file. It runs on demand. Scheduled verify is off by default; a profile can enable it with its own period. It writes metrics for node-exporter's textfile collector.
+`haulpass customs` (alias `verify`) checks every file against the ledger, several files at a time. It runs on demand. Scheduled verify is off by default; a profile enables it with `verify_days`, and housekeeping then runs it when due. Planned and not built: one worker per disk where a plugin can tell which disk holds a file, and metrics for node-exporter's textfile collector.
 
 ## Config
 
@@ -258,21 +279,21 @@ Extension goes through the Go interfaces in the public [`plugin`](plugin/README.
 |---|---|---|---|
 | Hook | `after_haul = "<command>"` in a profile, or `--after-haul`. No code. | all | built |
 | Compile-time | a Go package that registers itself by name and is linked into haulpass | all | built (`hook` is one) |
-| Run-time | a `.so` named by absolute path in the profile's `plugins` list | Linux and macOS, plugin flavour of the release | built |
-| On the target | filesystem plugins: mergerfs, btrfs | - | not built |
-| Ledger formats | other ledger layouts | - | not built |
+| Run-time | a `.so` named by absolute path in the profile's `plugins` list | Linux and macOS, in a haulpass built with cgo: your own build, or the release's `linux-amd64-plugins` archive | built |
+| On the target | filesystem plugins: mergerfs, btrfs | - | planned for v2 |
+| Ledger formats | other ledger layouts | - | planned for v2 |
 
 A profile lists what it uses and gives each plugin its own section:
 
 ```toml
-[profile.lab]
-to = "msi@10.10.1.10"
-root = "/srv/media/pool"
-plugins = ["/home/sunny/.local/lib/haulpass/jellyfin.so"]
+[profile.library]
+to = "user@host"
+root = "/srv/library"
+plugins = ["/home/<you>/.local/lib/haulpass/jellyfin.so"]
 after_haul = "notify-send 'haulpass' \"$HAULPASS_STAMPED files stamped\""
 
-[profile.lab.plugin.jellyfin]
-url = "http://10.10.1.10:8096"
+[profile.library.plugin.jellyfin]
+url = "http://<jellyfin-host>:8096"
 ```
 
 Plugins are loaded and configured before anything is sent, so a wrong name or setting stops the run early. After the haul each one is told what was stamped. A plugin that fails then is a warning, not an error: the files are stamped already.
@@ -285,18 +306,42 @@ Runs one command with `sh -c` on the machine haulpass runs on, only when the hau
 
 A run-time plugin is a Go `package main` that exports `func New() plugin.Plugin`. It lives in its own repository, not here. The author's own (Jellyfin library refresh, and later mergerfs and btrfs) are in [snskArora/tools](https://github.com/snskArora/tools) under `haulpass-plugins/`, each with its settings documented there.
 
+Go loads a `.so` only when it and the haulpass that loads it were compiled from the same haulpass source, with the same Go version and the same build flags. Anything else is refused with "plugin was built with a different version of package ...". There are two ways to get a matching pair.
+
+**Your own build of both.** Build haulpass from a checkout, and build the plugin against that same checkout:
+
 ```bash
 go build -o haulpass ./cmd/haulpass            # in the haulpass tree; needs a C compiler, so the binary can load plugins
-cd <the plugin's module>
+cd <the plugin's module>                       # its go.mod resolves github.com/snskArora/haulpass to that same tree (a replace line)
 haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so
 haulpass plugin list                           # says whether this binary can load .so files
 ```
 
-The `.so` and the haulpass that loads it must be built against the same haulpass source, with the same Go version and build flags; Go refuses anything else. So the plugin's `go.mod` must resolve `github.com/snskArora/haulpass` to the tree the binary came from. A plugin needs rebuilding only when the code of the `plugin` package, the Go version or the build flags change; changes elsewhere in haulpass leave an existing `.so` loadable. The release has a `linux-amd64-plugins` archive with a haulpass that can load plugins. The static binaries for other platforms cannot load `.so` files.
+Such a plugin needs rebuilding only when the code of the `plugin` package, the Go version or the build flags change; changes elsewhere in haulpass leave an existing `.so` loadable.
+
+**The release's `linux-amd64-plugins` archive.** Its haulpass is built with `-trimpath`, and it loads a plugin only when that plugin was compiled the same way from inside a checkout of haulpass itself, at the release's tag:
+
+```bash
+go version ./haulpass                          # the archive's binary: prints the Go version it was built with, for example go1.27.5
+git clone --depth 1 --branch v1.0.0 https://github.com/snskArora/haulpass
+cp -r <the plugin's package folder> haulpass/jellyfin
+cd haulpass
+GOTOOLCHAIN=go1.27.5 CGO_ENABLED=1 go build -buildmode=plugin -trimpath -o ~/.local/lib/haulpass/jellyfin.so ./jellyfin
+```
+
+| Point | Note |
+|---|---|
+| Inside the checkout | a plugin built in its own module is refused by the archive's haulpass, even when it is built with `-trimpath`. Compiled as a folder of the haulpass tree it loads. |
+| `-trimpath` | the release is built with it, so the plugin must be too. `haulpass plugin build` does not pass it: what it builds loads into a haulpass you built yourself, not into the archive's. |
+| Tag and Go version | the checkout must be the release's tag, and the Go version must be exactly the one `go version` printed. `GOTOOLCHAIN=<that version>` makes Go fetch and use it. |
+| The plugin folder | the plugin's `.go` files, without a `go.mod` of its own. A plugin that imports modules haulpass does not use needs them added to the checkout's `go.mod` first; that case has not been tried. |
+| Every release | build the plugin again for each release you install. |
+
+The archive's haulpass is linked against the system C library (glibc). The other release binaries are static and cannot load `.so` files; `haulpass plugin list` says which kind a binary is.
 
 In the TUI the plugins of the starting profile are set up before the screen opens, so the key prompt appears in the terminal first. A profile switched to later that needs to ask is reported in the log with what to do.
 
-### Planned: mergerfs and btrfs
+### Planned for v2: mergerfs and btrfs
 
 Both would run on the target, beside the agent, and live with the other plugins in [snskArora/tools](https://github.com/snskArora/tools), not in this repository. The transfer itself uses plain POSIX calls and works on any filesystem; these add what only the filesystem knows.
 
@@ -309,7 +354,9 @@ Both would run on the target, beside the agent, and live with the other plugins 
 
 The agent is the same binary, started over SSH as `haulpass agent`. It installs into the home folder, without root.
 
-Planned and not built yet: each release binary embeds the Linux agent builds, so client and agent always match on any client platform; and during install it offers to add a systemd user timer (no root) for housekeeping: trash purge and other expiry work, daily by default, schedule set in config. Housekeeping also starts a scheduled verify when a profile has enabled one and it is due.
+`agent install --profile <name> --timer` adds a systemd user timer (no root) on the target that runs housekeeping: trash purge, stale part files, and a verify when the profile has enabled one and it is due. Daily by default; the schedule is the profile's `housekeeping` key.
+
+Planned for v2: each release binary embeds the Linux agent builds, so client and agent always match on any client platform.
 
 ### Install and upgrade
 
@@ -324,7 +371,7 @@ Planned and not built yet: each release binary embeds the Linux agent builds, so
 | Check | the upload's sha256 must match, and it must run (`--version`) on the target. |
 | Replace | one rename over the old copy. A failed check removes the upload and leaves the target as it was. |
 
-The destination is the profile's `agent_path`, or `--agent-path` for `--to` targets, by default `.local/bin/haulpass` below the home folder. Each target asks for its password once. Not built yet: binaries for other platforms embedded in the release, and the optional systemd user timer for housekeeping.
+The destination is the profile's `agent_path`, or `--agent-path` for `--to` targets, by default `.local/bin/haulpass` below the home folder. Each target asks for its password once. When client and target run different builds, haulpass warns and names the command. Planned for v2: binaries for other platforms embedded in the release.
 
 ## Ground rules
 
@@ -356,10 +403,11 @@ Follow it live with `tail -f ~/.local/state/haulpass/haulpass.log`.
 
 | Command | What |
 |---|---|
-| `haulpass doctor` | checks a target: agent version, disks, free space, SSH connection limits |
-| headless mode | the same engine with machine-readable events and exit codes |
-| receipts | a log on both ends of what was sent, when, and how it was verified |
+| `haulpass plugin list`, `haulpass plugin build` | what this binary has built in and whether it can load `.so` files; build a run-time plugin against this source |
+| `haulpass --version` | the version; an untagged build calls itself `dev-<first 8 hex digits of its own sha256>` |
+| headless mode | every command works without the TUI; `--json` gives machine-readable events and a closing summary, and the exit status is non-zero on any failure |
+| receipts (planned for v2) | a log on both ends of what was sent, when, and how it was verified |
 
 ## Roadmap
 
-See the v1 and v2 tables in the [README](README.md).
+See the v1, v2 and v3 tables in the [README](README.md).

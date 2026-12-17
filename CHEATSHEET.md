@@ -37,6 +37,9 @@
 | `c` or `F5` | haul the selection into the folder open on the right |
 | `x` | cancel the running haul (what arrived is kept) |
 | `p` / `e` | switch profile / settings for this session only |
+| `[` / `]` | scroll the log back / forward (also the mouse wheel over it) |
+| `m` | release the mouse to select and copy text; `m` again takes it back |
+| `y` / `n` | when a haul ends with files held back: replace them / leave them |
 | `r`, `.`, `?`, `q` | reread, show dot files, help, quit |
 
 On the target side `+` is a stamped file and `?` is a file the ledger does not know.
@@ -62,13 +65,15 @@ On the target side `+` is a stamped file and `?` is a file the ledger does not k
 | Copy text out of the TUI | press `m`, select with the mouse, press `m` again |
 | Let the target do it on a schedule | `haulpass agent install --profile lab --timer` |
 | Upgrade haulpass on the target | `haulpass agent upgrade` |
+| Follow or stop a running ledger migration | the same `ledger migrate` command again / with `--stop` |
 
 ## Plugins
 
 | Do | Command or setting |
 |---|---|
 | Run a command after each haul | `after_haul = "..."` in the profile, or `--after-haul "..."` |
-| Build a run-time plugin | in the plugin's own source folder: `haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so` |
+| Build a run-time plugin, for a haulpass you built yourself | in the plugin's own source folder: `haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so` |
+| Build one for the release's `linux-amd64-plugins` archive | inside a haulpass checkout at the release's tag, with the plugin's folder copied in: `CGO_ENABLED=1 go build -buildmode=plugin -trimpath -o ~/.local/lib/haulpass/jellyfin.so ./jellyfin`, with the Go version `go version ./haulpass` prints. See the wiki, "Run-time plugins". |
 | Use it | `plugins = ["/home/<you>/.local/lib/haulpass/jellyfin.so"]` and a `[profile.<name>.plugin.jellyfin]` section with `url` |
 | Give the API key without being asked | `HAULPASS_JELLYFIN_API_KEY=... haulpass haul ...` |
 | What this binary supports | `haulpass plugin list` |
@@ -110,7 +115,17 @@ Every config key is also a flag (`streams` is `--streams`) that overrides the pr
 | `skipped` | already on the target with the same content |
 | `failed` | not stamped; the reason follows |
 | `note  resumed` | chunks from an earlier run were kept |
-| `error: refused, the target already has` | same path, other content: nothing was sent; use `--overwrite` if you mean it |
+| `comparing with the target` | originals the target already lists are being read to prove them equal; the other files travel meanwhile |
+| `held back, the target already has` | same path, other content: those files were not sent, everything else was; use `--overwrite` if you mean it |
 | `compression: X sent as Y` | what compression saved on the wire |
+
+## Sources on another machine
+
+haulpass sends from the machine it runs on. For sources on a remote machine, run it there (`agent install` already put it at `~/.local/bin/haulpass`).
+
+| Do | Command |
+|---|---|
+| Between two folders or disks of the same remote machine | `ssh -t user@A '~/.local/bin/haulpass haul --to local --root /srv/library -d docs -s /mnt/usb/docs'` |
+| From remote machine A to remote machine B | `ssh -t user@A '~/.local/bin/haulpass haul --to user@B --root /srv/library -d docs -s /data/docs'` |
 
 Full documentation: [wiki.md](wiki.md).

@@ -31,7 +31,8 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.27.x"
+          check-latest: true
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
@@ -49,7 +50,8 @@ jobs:
           path: dist/*
 
   # The plugin flavour can load run-time plugins (.so). It links against the system C library, so it is built
-  # for Linux amd64 only. Plugins live in their own repositories and are built against the same source and flags.
+  # for Linux amd64 only. A plugin for it is compiled inside a checkout of this tag, with -trimpath and the Go
+  # version used here: see wiki.md, "Run-time plugins".
   plugins:
     runs-on: ubuntu-latest
     env:
@@ -60,7 +62,8 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.27.x"
+          check-latest: true
       - name: Build
         env:
           CGO_ENABLED: "1"
