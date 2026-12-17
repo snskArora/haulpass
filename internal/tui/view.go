@@ -212,6 +212,9 @@ func (m *Model) bottomLines(w int) []string {
 			}
 		}
 		lines = append(lines, fit(head+bar(frac, max(min(w-len(head)-len(tail)-2, 40), 0))+tail, w))
+		if j.files > 0 && j.comparing != "" {
+			lines = append(lines, dim.Render(fit("  comparing with the target  "+j.comparing, w)))
+		}
 		for i, p := range j.order {
 			if i == 3 {
 				lines = append(lines, dim.Render(fit(fmt.Sprintf("  and %d more in flight", len(j.order)-3), w)))
@@ -268,7 +271,7 @@ func (m *Model) modalView() string {
 			dim.Render("It is created on the target by the first haul into it."), dim.Render("enter open   esc cancel"))
 	case conflictModal:
 		j := m.conflict
-		add(bold.Render(fmt.Sprintf("Haul %d refused: the target already has these with other content", j.id)), "")
+		add(bold.Render(fmt.Sprintf("Haul %d: held back, the target already has these with other content", j.id)), "")
 		var ce *hauler.ConflictError
 		if errors.As(j.err, &ce) {
 			for i, p := range ce.Paths {
@@ -279,7 +282,7 @@ func (m *Model) modalView() string {
 				add(fit("  "+p, w-4))
 			}
 		}
-		add("", "Replace them for this one haul? Old copies go to the trash on the target.", "", dim.Render("y replace   n skip this haul"))
+		add("", "Replace them for this one haul? Old copies go to the trash on the target.", "", dim.Render("y replace   n leave them"))
 	case profileModal:
 		add(bold.Render("Profiles"), "")
 		for i, name := range m.profiles() {

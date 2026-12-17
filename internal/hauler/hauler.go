@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +57,8 @@ type Options struct {
 	// SkipCompress lists file extensions that are never tested for compression. Nil means DefaultSkip;
 	// an empty list tests every type.
 	SkipCompress []string
+	// Only, when set, limits the haul to these paths below Root, out of everything the sources hold.
+	Only []string
 	// Repair makes the target read back every file a rerun would skip; one that no longer matches is replaced.
 	Repair bool
 	// Limit caps the bytes put on the wire per second, over all streams together. Zero is no cap.
@@ -144,10 +147,13 @@ type Result struct {
 }
 
 // ConflictError lists what the target already holds under the same paths with other content.
-type ConflictError struct{ Paths []string }
+type ConflictError struct {
+	// Paths describe each file for a person; Rels are the same files as paths below the root.
+	Paths, Rels []string
+}
 
 func (e *ConflictError) Error() string {
-	return fmt.Sprintf("refused, the target already has:\n  %s\noverwrite must be enabled for this transfer to replace files", strings.Join(e.Paths, "\n  "))
+	return fmt.Sprintf("held back, the target already has:\n  %s\noverwrite must be enabled for a transfer to replace these files; the other files are not affected", strings.Join(e.Paths, "\n  "))
 }
 
 // RemoteError is a refusal reported by the agent, as opposed to a broken connection.
@@ -292,6 +298,19 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	if err != nil {
 		return nil, err
 	}
+	if opt.Only != nil {
+		only := map[string]bool{}
+		for _, rel := range opt.Only {
+			only[rel] = true
+		}
+		kept := items[:0]
+		for _, it := range items {
+			if only[it.rel] {
+				kept = append(kept, it)
+			}
+		}
+		items = kept
+	}
 	if opt.SameMachine {
 		for _, it := range items {
 			dst := filepath.Join(opt.Root, filepath.FromSlash(it.rel))
@@ -371,18 +390,21 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 		// a repair has the target read its copies back during planning; with every stream open it reads several at once
 		widen()
 	}
-	todo, err := r.plan(items, res)
+	p, err := r.preflight(items)
 	if err != nil {
 		return res, err
 	}
-	for _, it := range todo {
+	var need uint64
+	for _, it := range p.now {
+		need += it.size
+	}
+	// files that turn out to need sending later are checked as they join
+	if need > 0 && (p.free < need || p.free-need < opt.MinFree) {
+		return res, fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", need, p.free, opt.MinFree)
+	}
+	for _, it := range p.now {
 		r.emit(Event{Kind: Planned, Path: it.rel, Total: it.size})
 	}
-	if opt.DryRun || len(todo) == 0 {
-		return res, nil
-	}
-
-	widen()
 
 	per := int64(opt.ChunkSize)
 	if comp != nil {
@@ -400,7 +422,9 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 		r.bufs <- nil
 	}
 
+	// mu guards the result, the conflicts and the bytes committed to the target's free space
 	var mu sync.Mutex
+	committed, tried := need, len(p.now)
 	record := func(it item, err error) {
 		if err != nil {
 			// only a refusal by the target makes the part file worthless; after an interruption it is what a later run resumes from
@@ -425,58 +449,142 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 		r.emit(Event{Kind: Stamped, Path: it.rel, Bytes: it.size, Total: it.size})
 	}
 
-	var wg sync.WaitGroup
-	var small, large []item
-	for _, it := range todo {
-		if opt.BatchBelow > 0 && it.size < uint64(opt.BatchBelow) && it.size <= uint64(opt.ChunkSize) {
-			small = append(small, it)
-		} else {
-			large = append(large, it)
-		}
-	}
-	for len(small) > 0 && ctx.Err() == nil {
-		var size uint64
-		k := 0
-		for k < len(small) && k < maxBatchFiles && size+small[k].size <= uint64(opt.ChunkSize) {
-			size += small[k].size
-			k++
-		}
-		group := small[:k]
-		small = small[k:]
-		buf, err := r.buffer()
+	// Files the target already lists are judged while the others travel: each original is read here, and one
+	// that has to be sent after all joins the haul through late.
+	late := make(chan item, len(p.compare))
+	judged := func(it item, sum []byte, err error) {
+		e := p.existing[it.rel]
+		it.resume = e.HasPart
 		if err != nil {
-			break
-		}
-		b := r.readBatch(group, buf, record)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { r.bufs <- buf }()
-			r.haulBatch(b, record)
-		}()
-	}
-	finishers := make(chan struct{}, opt.Streams)
-	for _, it := range large {
-		if ctx.Err() != nil {
-			break
-		}
-		r.emit(Event{Kind: Started, Path: it.rel, Total: it.size})
-		sum, err := r.sendChunks(it)
-		if err != nil {
-			record(it, err)
-			continue
-		}
-		finishers <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-finishers }()
-			err := r.inspect(it, sum)
-			if isCode(err, wire.Code_HASH_MISMATCH) {
-				err = r.again(it, err)
+			if ctx.Err() == nil {
+				mu.Lock()
+				tried++
+				res.Failed[it.rel] = err
+				r.emit(Event{Kind: Failed, Path: it.rel, Message: "the original could not be read: " + err.Error()})
+				mu.Unlock()
 			}
-			record(it, err)
-		}()
+			return
+		}
+		same := bytes.Equal(sum, e.LedgerHash)
+		damaged := same && e.OnDisk && opt.Repair && !r.intact(it, e.LedgerHash)
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case damaged:
+			r.emit(Event{Kind: Note, Path: it.rel, Message: "damaged on the target; sending it again"})
+			it.replace = true
+		case same && e.OnDisk:
+			res.Skipped++
+			r.emit(Event{Kind: Skipped, Path: it.rel, Message: "already on the target with the same content"})
+			return
+		case same:
+			r.emit(Event{Kind: Note, Path: it.rel, Message: "the ledger lists this file but the target lacks it; sending it again"})
+		case opt.Overwrite:
+			it.replace = true
+		case e.OnDisk:
+			p.conflict(it, it.rel+" (different content)")
+			return
+		default:
+			p.conflict(it, it.rel+" (in the ledger but missing from the target)")
+			return
+		}
+		tried++
+		if p.free < committed+it.size || p.free-(committed+it.size) < opt.MinFree {
+			err := fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", committed+it.size, p.free, opt.MinFree)
+			res.Failed[it.rel] = err
+			r.emit(Event{Kind: Failed, Path: it.rel, Message: err.Error()})
+			return
+		}
+		committed += it.size
+		r.emit(Event{Kind: Planned, Path: it.rel, Total: it.size})
+		late <- it
+	}
+	go func() {
+		r.compare(p.compare, len(items), judged)
+		close(late)
+	}()
+	// take waits for the next file that joined and returns it with every other one that is ready; nil at the end
+	take := func() []item {
+		it, ok := <-late
+		if !ok {
+			return nil
+		}
+		out := []item{it}
+		for {
+			select {
+			case it, ok := <-late:
+				if !ok {
+					return out
+				}
+				out = append(out, it)
+			default:
+				return out
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	finishers := make(chan struct{}, opt.Streams)
+	dispatch := func(todo []item) {
+		if opt.DryRun || len(todo) == 0 {
+			return
+		}
+		widen()
+		var small, large []item
+		for _, it := range todo {
+			if opt.BatchBelow > 0 && it.size < uint64(opt.BatchBelow) && it.size <= uint64(opt.ChunkSize) {
+				small = append(small, it)
+			} else {
+				large = append(large, it)
+			}
+		}
+		for len(small) > 0 && ctx.Err() == nil {
+			var size uint64
+			k := 0
+			for k < len(small) && k < maxBatchFiles && size+small[k].size <= uint64(opt.ChunkSize) {
+				size += small[k].size
+				k++
+			}
+			group := small[:k]
+			small = small[k:]
+			buf, err := r.buffer()
+			if err != nil {
+				break
+			}
+			b := r.readBatch(group, buf, record)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { r.bufs <- buf }()
+				r.haulBatch(b, record)
+			}()
+		}
+		for _, it := range large {
+			if ctx.Err() != nil {
+				break
+			}
+			r.emit(Event{Kind: Started, Path: it.rel, Total: it.size})
+			sum, err := r.sendChunks(it)
+			if err != nil {
+				record(it, err)
+				continue
+			}
+			finishers <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-finishers }()
+				err := r.inspect(it, sum)
+				if isCode(err, wire.Code_HASH_MISMATCH) {
+					err = r.again(it, err)
+				}
+				record(it, err)
+			}()
+		}
+	}
+	dispatch(p.now)
+	for batch := take(); batch != nil; batch = take() {
+		dispatch(batch)
 	}
 	wg.Wait()
 	res.Raw, res.Wire, res.Level, res.Streams = r.raw.Load(), r.wired.Load(), r.comp.describe(), int(r.live.Load())
@@ -486,8 +594,13 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	if cause := context.Cause(ctx); cause != nil {
 		return res, cause
 	}
+	if len(p.conflicts) > 0 {
+		sort.Strings(p.conflicts)
+		sort.Strings(p.rels)
+		return res, &ConflictError{Paths: p.conflicts, Rels: p.rels}
+	}
 	if len(res.Failed) > 0 {
-		return res, fmt.Errorf("%d of %d files failed", len(res.Failed), len(todo))
+		return res, fmt.Errorf("%d of %d files failed", len(res.Failed), tried)
 	}
 	return res, nil
 }
@@ -714,12 +827,26 @@ func (r *run) replace(cause error, control bool) {
 	}
 }
 
-func (r *run) plan(items []item, res *Result) ([]item, error) {
+// planned is what the target's answer to the preflight makes of the sources.
+type planned struct {
+	// now can be sent at once: the target does not have them
+	now []item
+	// compare are listed in the target's ledger: the original is read first, and sent only when it has to be
+	compare  []item
+	existing map[string]*wire.Existing
+	// conflicts are held back: the target has other content under the same path
+	conflicts, rels []string
+	free            uint64
+}
+
+func (p *planned) conflict(it item, why string) {
+	p.conflicts, p.rels = append(p.conflicts, why), append(p.rels, it.rel)
+}
+
+func (r *run) preflight(items []item) (*planned, error) {
 	req := &wire.Preflight{RequirePaths: r.opt.RequirePaths}
-	var need uint64
 	for _, it := range items {
 		req.Files = append(req.Files, &wire.FileSpec{Path: it.rel, Size: it.size})
-		need += it.size
 	}
 	var pre *wire.PreflightReply
 	err := r.withConn(func(c *conn) error {
@@ -733,141 +860,102 @@ func (r *run) plan(items []item, res *Result) ([]item, error) {
 	if len(pre.MissingRequired) > 0 {
 		return nil, fmt.Errorf("required paths missing on the target: %s", strings.Join(pre.MissingRequired, ", "))
 	}
-	existing := map[string]*wire.Existing{}
+	p := &planned{existing: map[string]*wire.Existing{}, free: pre.FreeBytes}
 	for _, e := range pre.Existing {
-		existing[e.Path] = e
+		p.existing[e.Path] = e
 	}
-	// Files the target already lists are compared before anything is sent: the source is hashed here, and for a
-	// repair the target reads its copy back. Both are done for several files at once.
-	type verdict struct {
-		same, damaged bool
-		err           error
-	}
-	verdicts := make([]verdict, len(items))
-	var compare []int
-	var compareBytes uint64
-	for i, it := range items {
-		if e := existing[it.rel]; e != nil && e.LedgerHash != nil && e.CollidesWith == "" {
-			compare = append(compare, i)
-			compareBytes += it.size
+	for _, it := range items {
+		e := p.existing[it.rel]
+		if e == nil {
+			p.now = append(p.now, it)
+			continue
 		}
+		it.resume = e.HasPart
+		switch {
+		case e.CollidesWith != "":
+			p.conflict(it, fmt.Sprintf("%s (differs only by case from %s)", it.rel, e.CollidesWith))
+		case e.LedgerHash != nil:
+			p.compare = append(p.compare, it)
+		case !e.OnDisk:
+			p.now = append(p.now, it)
+		case r.opt.Overwrite:
+			it.replace = true
+			p.now = append(p.now, it)
+		default:
+			p.conflict(it, it.rel+" (on the target but not in the ledger)")
+		}
+	}
+	return p, nil
+}
+
+// compare reads the originals of the files the target already lists and hands each hash to judged, from several
+// goroutines at once. It reports its progress, and ends that report with an empty Comparing event.
+func (r *run) compare(items []item, of int, judged func(it item, sum []byte, err error)) {
+	if len(items) == 0 {
+		return
+	}
+	var total uint64
+	for _, it := range items {
+		total += it.size
 	}
 	// several readers at once help on an SSD and hurt on a spinning disk, where they make the head jump
 	workers := min(max(runtime.NumCPU(), 2), 8)
-	if len(compare) > 0 {
-		if fsx.Rotational(items[compare[0]].src) {
-			workers = 1
-		}
-		r.emit(Event{Kind: Note, Message: fmt.Sprintf("the target already lists %d of %d files: reading the originals here to compare them (%s) before anything is sent",
-			len(compare), len(items), sizeText(compareBytes))})
+	if fsx.Rotational(items[0].src) {
+		workers = 1
 	}
+	r.emit(Event{Kind: Note, Message: fmt.Sprintf("the target already lists %d of %d files: reading the originals here to compare them (%s) while the others are sent",
+		len(items), of, sizeText(total))})
 	var (
-		cmu       sync.Mutex
-		readBytes uint64
-		compared  int
-		began     = time.Now()
-		shown     time.Time
+		mu    sync.Mutex
+		read  uint64
+		done  int
+		began = time.Now()
+		shown time.Time
 	)
-	// called with cmu held
+	// called with mu held
 	report := func(path string, force bool) {
 		if !force && time.Since(shown) < 250*time.Millisecond {
 			return
 		}
 		shown = time.Now()
-		msg := fmt.Sprintf("%d/%d files  %s of %s", compared, len(compare), sizeText(readBytes), sizeText(compareBytes))
+		msg := fmt.Sprintf("%d/%d files  %s of %s", done, len(items), sizeText(read), sizeText(total))
 		if secs := time.Since(began).Seconds(); secs >= 1 {
-			msg += fmt.Sprintf("  %s/s", sizeText(uint64(float64(readBytes)/secs)))
+			msg += fmt.Sprintf("  %s/s", sizeText(uint64(float64(read)/secs)))
 		}
-		r.emit(Event{Kind: Comparing, Path: path, Bytes: readBytes, Total: compareBytes, Message: msg})
+		r.emit(Event{Kind: Comparing, Path: path, Bytes: read, Total: total, Message: msg})
 	}
-	queue := make(chan int)
+	queue := make(chan item)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range queue {
-				it, e := items[i], existing[items[i].rel]
+			for it := range queue {
 				sum, err := hashFileCtx(r.ctx, it.src, r.opt.Hash, func(n uint64) {
-					cmu.Lock()
-					readBytes += n
+					mu.Lock()
+					read += n
 					report(it.rel, false)
-					cmu.Unlock()
+					mu.Unlock()
 				})
-				cmu.Lock()
-				compared++
-				report(it.rel, compared == len(compare))
-				cmu.Unlock()
-				if err != nil {
-					verdicts[i].err = err
-					continue
-				}
-				v := verdict{same: bytes.Equal(sum, e.LedgerHash)}
-				v.damaged = v.same && e.OnDisk && r.opt.Repair && !r.intact(it, e.LedgerHash)
-				verdicts[i] = v
+				mu.Lock()
+				done++
+				report(it.rel, done == len(items))
+				mu.Unlock()
+				judged(it, sum, err)
 			}
 		}()
 	}
 feed:
-	for _, i := range compare {
+	for _, it := range items {
 		select {
-		case queue <- i:
+		case queue <- it:
 		case <-r.ctx.Done():
 			break feed
 		}
 	}
 	close(queue)
 	wg.Wait()
-	if err := r.ctx.Err(); err != nil {
-		return nil, err
-	}
-	var todo []item
-	var conflicts []string
-	for i, it := range items {
-		e := existing[it.rel]
-		if e == nil {
-			todo = append(todo, it)
-			continue
-		}
-		if verdicts[i].err != nil {
-			return nil, verdicts[i].err
-		}
-		it.resume = e.HasPart
-		same := verdicts[i].same
-		switch {
-		case e.CollidesWith != "":
-			conflicts = append(conflicts, fmt.Sprintf("%s (differs only by case from %s)", it.rel, e.CollidesWith))
-		case verdicts[i].damaged:
-			r.emit(Event{Kind: Note, Path: it.rel, Message: "damaged on the target; sending it again"})
-			it.replace = true
-			todo = append(todo, it)
-		case same && e.OnDisk:
-			res.Skipped++
-			need -= it.size
-			r.emit(Event{Kind: Skipped, Path: it.rel, Message: "already on the target with the same content"})
-		case same:
-			r.emit(Event{Kind: Note, Path: it.rel, Message: "the ledger lists this file but the target lacks it; sending it again"})
-			todo = append(todo, it)
-		case !e.OnDisk && e.LedgerHash == nil:
-			todo = append(todo, it)
-		case r.opt.Overwrite:
-			it.replace = true
-			todo = append(todo, it)
-		case e.OnDisk && e.LedgerHash != nil:
-			conflicts = append(conflicts, it.rel+" (different content)")
-		case e.OnDisk:
-			conflicts = append(conflicts, it.rel+" (on the target but not in the ledger)")
-		default:
-			conflicts = append(conflicts, it.rel+" (in the ledger but missing from the target)")
-		}
-	}
-	if len(conflicts) > 0 {
-		return nil, &ConflictError{Paths: conflicts}
-	}
-	if pre.FreeBytes < need || pre.FreeBytes-need < r.opt.MinFree {
-		return nil, fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", need, pre.FreeBytes, r.opt.MinFree)
-	}
-	return todo, nil
+	r.emit(Event{Kind: Comparing})
 }
 
 // intact asks the target to read the file back. A target that cannot answer counts as intact: repair never

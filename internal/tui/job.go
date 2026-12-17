@@ -53,7 +53,9 @@ type job struct {
 	order                     []string
 	stamped                   []string
 	// comparing is the last report of the check before sending; empty once the plan is known
-	comparing  string
+	comparing string
+	// only limits a rerun to the files a conflict held back
+	only       []string
 	start, end time.Time
 	res        *hauler.Result
 	err        error
@@ -74,7 +76,7 @@ type jobMsg struct {
 func (j *job) reset() {
 	j.files, j.done, j.bad, j.skipped, j.total, j.sent = 0, 0, 0, 0, 0, 0
 	j.per, j.flights, j.order = map[string]uint64{}, map[string]*flight{}, nil
-	j.res, j.err, j.stamped = nil, nil, nil
+	j.res, j.err, j.stamped, j.comparing = nil, nil, nil, ""
 }
 
 func (j *job) launch() tea.Cmd {
@@ -84,7 +86,7 @@ func (j *job) launch() tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	j.cancel = cancel
 	j.ch = make(chan any, 512)
-	opt.Dest, opt.Overwrite = j.dest, j.overwrite
+	opt.Dest, opt.Overwrite, opt.Only = j.dest, j.overwrite, j.only
 	ch, sources := j.ch, j.sources
 	go func() {
 		res, err := hauler.Haul(ctx, d, opt, sources, func(e hauler.Event) { ch <- e })
@@ -149,7 +151,6 @@ func (j *job) apply(e hauler.Event) string {
 	case hauler.Comparing:
 		j.comparing = e.Message
 	case hauler.Planned:
-		j.comparing = ""
 		j.files++
 		j.total += e.Total
 	case hauler.Skipped:

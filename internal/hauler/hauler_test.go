@@ -146,7 +146,9 @@ func TestRerunSkipsAndChangedSourceIsRefused(t *testing.T) {
 		case hauler.Note:
 			said += e.Message
 		case hauler.Comparing:
-			last = e.Message
+			if e.Message != "" {
+				last = e.Message
+			}
 		}
 	})
 	if err != nil || res.Skipped != len(content) || res.Sent != 0 {
@@ -563,5 +565,55 @@ func TestBandwidthLimitSlowsTheHaul(t *testing.T) {
 	}
 	if took := time.Since(start); took < 900*time.Millisecond {
 		t.Fatalf("3 MiB at 2 MiB/s finished in %v", took)
+	}
+}
+
+func TestAConflictHoldsBackOnlyItsFileWhileTheRestTravels(t *testing.T) {
+	src, content := makeTree(t)
+	root := t.TempDir()
+	opt := options(root, "sha256")
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
+		t.Fatal(err)
+	}
+	old := content["tiny.txt"]
+	os.WriteFile(filepath.Join(src, "tiny.txt"), []byte("different"), 0o600)
+	os.WriteFile(filepath.Join(src, "fresh.txt"), []byte("fresh"), 0o600)
+	res, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	var ce *hauler.ConflictError
+	if !errors.As(err, &ce) || len(ce.Rels) != 1 || ce.Rels[0] != "videos/trip/tiny.txt" {
+		t.Fatalf("the changed file was not held back: %v", err)
+	}
+	if res == nil || res.Sent != 1 || res.Skipped != len(content)-1 {
+		t.Fatalf("the rest of the haul did not go through: %+v", res)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "videos", "trip", "tiny.txt")); !bytes.Equal(b, old) {
+		t.Fatal("the file held back was touched on the target")
+	}
+	// the answer to the conflict sends just that file
+	opt.Overwrite, opt.Only = true, ce.Rels
+	res, err = hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err != nil || res.Sent != 1 || res.Skipped != 0 {
+		t.Fatalf("replacing the file held back: %+v %v", res, err)
+	}
+	content["tiny.txt"], content["fresh.txt"] = []byte("different"), []byte("fresh")
+	checkTarget(t, root, "sha256", content)
+}
+
+func TestAFileThatJoinsLateIsRefusedWhenTheSpaceIsSpokenFor(t *testing.T) {
+	src, content := makeTree(t)
+	root := t.TempDir()
+	opt := options(root, "sha256")
+	if _, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// the target lost a file its ledger lists, so the original has to travel again once it was compared
+	os.Remove(filepath.Join(root, "videos", "trip", "sub", "big.bin"))
+	opt.MinFree = 1 << 60
+	res, err := hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err == nil || res == nil || res.Failed["videos/trip/sub/big.bin"] == nil || !strings.Contains(res.Failed["videos/trip/sub/big.bin"].Error(), "not enough space") {
+		t.Fatalf("no refusal for want of space: %+v %v", res, err)
+	}
+	if res.Skipped != len(content)-1 {
+		t.Fatalf("the files already there were not skipped: %+v", res)
 	}
 }

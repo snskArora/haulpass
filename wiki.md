@@ -81,7 +81,7 @@ Every frame has three parts:
 ### A transfer, step by step
 
 1. **Connect.** One SSH connection starts the agent and takes the root's lock. Both sides exchange protocol and program versions.
-2. **Preflight.** The client sends the destination and the file list. The agent answers with required paths, free space, existing paths, ledger entries and leftover part files. Refusals and conflicts are shown before a byte moves.
+2. **Preflight.** The client sends the destination and the file list. The agent answers with required paths, free space, existing paths, ledger entries and leftover part files. Files the target does not have start travelling at once. Files its ledger already lists are compared in the background while the others travel: each original is read and hashed here, and it is skipped (same content), sent (the target lost its copy), or held back as a conflict (other content). A haul with a conflict still hauls everything else; the conflicts are listed at the end and nothing of theirs is touched on the target. Free space is checked for the first set before a byte moves, and for each later file as it joins; one that no longer fits is refused on its own.
 3. **Data connections.** More SSH connections are opened, up to `streams`. (The path probe that will pick the count is not built yet.)
 4. **Chunks.** Large files are cut into chunks and written at their offsets into a hidden `.part` file beside the destination. Each chunk frame names its file and offset, so any connection can carry any chunk. When a part file is left from an earlier run, the client first asks whether a chunk is already there and right.
 5. **Batches.** Small files travel many to a frame.
@@ -123,7 +123,7 @@ The hash is chosen per profile and recorded with each entry. A file that is repl
 | Case | Behaviour |
 |---|---|
 | Same path, same hash | already there: skipped |
-| Same path, different hash | conflict: refused. Overwrite can be enabled for that one transfer and switches itself off afterwards. |
+| Same path, different hash | conflict: that file is held back, the rest of the haul goes through. Overwrite can be enabled for one transfer and switches itself off afterwards. |
 | Same hash, different path | a warning, then copied |
 
 An overwritten file moves to `<root>/.haulpass/trash/`. Retention is `trash_days` (default 5; 0 deletes at once). Trash older than that is purged when a transfer starts, and later by the housekeeping timer. Where a pool refuses the rename into the trash folder, the old copy stays beside the file under a hidden name and is purged the same way.
@@ -229,7 +229,7 @@ It runs on the target and reads every stamped file once, hashing it with the old
 | Afterwards | set `hash` in the profile to the new one; the command prints the line. Until then haulpass refuses the root. |
 | Time | one read of every stamped file. Files are read and hashed several at a time: one worker per processor on the target, 16 at most, or `--jobs <n>`. It also counts as a whole-library verify. |
 
-A damaged or missing file is repaired with `haulpass haul --repair -d <folder> -s <originals>`: the target reads back every file it already has, and any that no longer matches its original is replaced (the damaged copy goes to the trash). A plain rerun does not do this: it trusts the ledger and skips what is listed there. Before any haul the sources that the target already lists are read and hashed here, so a file is only skipped when its content is proven equal. This can take long when much of the selection is already on the target: a note says how many files and bytes are read, and a `comparing with the target` line shows files, bytes and rate until the plan is known. Several files are read at a time, but only one when the sources are on a spinning disk, where parallel reads slow each other down. Cancelling stops it at once. For a repair the target reads its copies back over all streams at once.
+A damaged or missing file is repaired with `haulpass haul --repair -d <folder> -s <originals>`: the target reads back every file it already has, and any that no longer matches its original is replaced (the damaged copy goes to the trash). A plain rerun does not do this: it trusts the ledger and skips what is listed there. The sources that the target already lists are read and hashed here, so a file is only skipped when its content is proven equal. This can take long when much of the selection is already on the target, so it runs while the other files are sent: a note says how many files and bytes are read, and a `comparing with the target` line shows files, bytes and rate. Several files are read at a time, but only one when the sources are on a spinning disk, where parallel reads slow each other down. Cancelling stops it at once. For a repair the target reads its copies back over all streams at once.
 
 ## The TUI
 
@@ -242,7 +242,7 @@ A damaged or missing file is repaired with `haulpass haul --repair -d <folder> -
 | `c` or `F5` | queues the selection into the folder open on the right. Everything selected travels as one haul, so plugins run once for it. A selected file lands in the open folder; a selected folder lands there as a folder of the same name, as a file manager would copy it. |
 | Queue | hauls run one after another; more can be added while one runs. `x` cancels the running one and keeps what reached the target. |
 | Bottom panel | the overall bar by bytes with `(x/y files) (a/b size)`, rate and ETA, up to three files in flight with their phase (hauling or customs), and the log. Long log lines wrap; `[` and `]` or the mouse wheel over the panel scroll it back and forward. The panel is 14 rows high on a terminal of 34 rows or more, 10 below that. Every log line also goes to the [log file](#the-log-file). |
-| Conflict | a refused haul opens a prompt listing the files. `y` enables overwrite for that one haul; the next haul is refused again. |
+| Conflict | when a haul ends with files held back, a prompt lists them. `y` sends just those files again with overwrite enabled, for that one haul; `n` leaves them. |
 | `p` | switches profile (not while a haul runs). |
 | `e` | settings for this session: every config key can be changed, checked before it is accepted, and forgotten when haulpass exits. The config file is not touched. |
 | Password | asked once per target on connecting, kept in memory until haulpass exits, never written. The headless `haul` keeps it for one run only. |

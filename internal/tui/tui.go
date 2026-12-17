@@ -458,6 +458,7 @@ func (m *Model) onJob(msg jobMsg) tea.Cmd {
 			switch {
 			case errors.As(v.err, &ce):
 				j.state = conflicted
+				m.say(fmt.Sprintf("haul %d: %d stamped, %d skipped in %s; %d held back, the target has other content there", j.id, j.done, j.skipped, took, len(ce.Paths)))
 			case v.err != nil && j.state == cancelled:
 				m.say(fmt.Sprintf("haul %d cancelled; what reached the target is kept for a later run", j.id))
 			case v.err != nil:
@@ -683,10 +684,15 @@ func (m *Model) onModalKey(k tea.KeyMsg) tea.Cmd {
 		switch key {
 		case "y":
 			j.overwrite, j.state = true, queued
-			m.say(fmt.Sprintf("haul %d: overwrite enabled for this haul only", j.id))
+			// only the files that were held back travel again; the rest of the haul is done
+			var ce *hauler.ConflictError
+			if errors.As(j.err, &ce) {
+				j.only = ce.Rels
+			}
+			m.say(fmt.Sprintf("haul %d: replacing the files that were held back, for this haul only", j.id))
 		case "n", "esc":
 			j.state = refused
-			m.say(fmt.Sprintf("haul %d skipped: the target keeps its files", j.id))
+			m.say(fmt.Sprintf("haul %d: the files held back stay as they are on the target", j.id))
 		default:
 			return nil
 		}

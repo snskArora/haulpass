@@ -429,8 +429,12 @@ func printer(asJSON, dryRun bool, out, errOut io.Writer) func(hauler.Event) {
 		case hauler.Started:
 			return
 		case hauler.Comparing:
-			if live {
-				fmt.Fprintf(errOut, "\r\033[Kcomparing with the target  %s", e.Message)
+			// while files travel the bar has the line; before that the comparison is all there is to show
+			if live && bar.files == 0 {
+				fmt.Fprint(errOut, "\r\033[K")
+				if e.Message != "" {
+					fmt.Fprintf(errOut, "comparing with the target  %s", e.Message)
+				}
 			}
 			return
 		}
