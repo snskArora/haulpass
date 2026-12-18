@@ -42,7 +42,7 @@ type Settings struct {
 	TrashDays     *float64 `toml:"trash_days,omitempty" ask:"Days a replaced file stays in the trash (0 deletes at once)"`
 	VerifyDays    *float64 `toml:"verify_days,omitempty" ask:"Housekeeping verifies the whole library when the last check is older than this many days (0 or empty: never)"`
 	Housekeeping  *string  `toml:"housekeeping,omitempty" ask:"When the housekeeping timer runs, as a systemd calendar time (empty for daily)"`
-	Plugins       []string `toml:"plugins,omitempty" ask:"Plugins to run: built-in names or absolute paths of .so files, comma separated"`
+	Plugins       []string `toml:"plugins,omitempty" ask:"Plugins to run: built-in names or absolute paths of plugin programs, comma separated"`
 	AfterHaul     *string  `toml:"after_haul,omitempty" ask:"Command to run on this machine after a haul that stamped files (empty for none)"`
 	AgentPath     *string  `toml:"agent_path,omitempty" ask:"haulpass binary on the target"`
 	// Plugin holds each plugin's own settings, [profile.<name>.plugin.<plugin name>].
@@ -250,8 +250,11 @@ func (s Settings) Validate() error {
 		bad = append(bad, "housekeeping must be one line")
 	}
 	for _, p := range s.Plugins {
-		if (strings.ContainsAny(p, "/\\") || strings.HasSuffix(p, ".so")) && !strings.HasPrefix(p, "/") {
-			bad = append(bad, "plugin file "+p+" must be given as an absolute path")
+		switch {
+		case strings.TrimSpace(p) == "":
+			bad = append(bad, "plugins has an empty entry")
+		case IsPluginPath(p) && !filepath.IsAbs(p):
+			bad = append(bad, "plugin program "+p+" must be given as an absolute path")
 		}
 	}
 	if s.TrashDays != nil && *s.TrashDays < 0 {
@@ -381,4 +384,9 @@ func (f Field) Set(s *Settings, text string) error {
 func (f Field) Clear(s *Settings) {
 	v := reflect.ValueOf(s).Elem().FieldByIndex(f.index)
 	v.Set(reflect.Zero(v.Type()))
+}
+
+// IsPluginPath says whether an entry of plugins names a program, not a built-in plugin.
+func IsPluginPath(entry string) bool {
+	return strings.ContainsAny(entry, `/\`) || filepath.IsAbs(entry)
 }

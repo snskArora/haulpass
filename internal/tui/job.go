@@ -52,6 +52,7 @@ type job struct {
 	flights                   map[string]*flight
 	order                     []string
 	stamped                   []string
+	stampedBytes              uint64
 	// comparing is the last report of the check before sending; empty once the plan is known
 	comparing string
 	// only limits a rerun to the files a conflict held back
@@ -76,7 +77,7 @@ type jobMsg struct {
 func (j *job) reset() {
 	j.files, j.done, j.bad, j.skipped, j.total, j.sent = 0, 0, 0, 0, 0, 0
 	j.per, j.flights, j.order = map[string]uint64{}, map[string]*flight{}, nil
-	j.res, j.err, j.stamped, j.comparing = nil, nil, nil, ""
+	j.res, j.err, j.stamped, j.stampedBytes, j.comparing = nil, nil, nil, 0, ""
 }
 
 func (j *job) launch() tea.Cmd {
@@ -171,6 +172,7 @@ func (j *job) apply(e hauler.Event) string {
 	case hauler.Stamped:
 		j.done++
 		j.stamped = append(j.stamped, e.Path)
+		j.stampedBytes += e.Total
 		j.set(e.Path, e.Bytes)
 		j.land(e.Path)
 	case hauler.Failed:

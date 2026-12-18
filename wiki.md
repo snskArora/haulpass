@@ -10,11 +10,11 @@ Built and tested (state of 2026-12-17):
 |---|---|
 | `haulpass`, `haulpass tui` | the TUI: two panes (local, target), multi-select, new target folders, a queue of hauls, overall and per-file progress, conflict prompt, profile switcher, session-only settings, mouse. See [The TUI](#the-tui). |
 | `haulpass agent install` (alias `upgrade`) | puts this binary on one or more targets over SSH and replaces an older copy; see [Agent](#agent) |
-| Plugins | `after_haul` hook, compile-time plugins, run-time `.so` plugins; a Jellyfin library refresh exists as a `.so` in another repository. `haulpass plugin list`, `haulpass plugin build`. See [Plugins](#plugins). |
+| Plugins | `after_haul` hook, built-in plugins, and plugins that are programs in any language, spoken to over a small JSON protocol; a Jellyfin library refresh exists as one in another repository. `haulpass plugin list`, `haulpass plugin check`. See [Plugins](#plugins). |
 | `haulpass customs` (alias `verify`) | reads every ledger file back on the target, several at a time, and compares hashes; `--scan` adds files the ledger does not know, narrowed by the profile's `[scan]` section; `--path` narrows it |
 | `haulpass import` | stamps files that reached the target another way, each proven equal to its original |
 | `haulpass housekeeping` | trash purge, stale part files, verify when due; `agent install --timer` schedules it on the target |
-| `haulpass doctor` | connection, agent version, root, required paths, free space (where a haul into the profile's `dest` would land), ledger, last verify |
+| `haulpass doctor` | plugins, connection, agent version, root, required paths, free space (where a haul into the profile's `dest` would land), ledger, last verify |
 | `haulpass haul --repair` | the target reads back files it already has and replaces any that no longer match the original |
 | `haulpass haul` (alias `send`) | preflight (required paths, free space on the filesystem the files land on, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp. Files the target does not have start travelling at once; files its ledger already lists are compared in the background and join, are skipped, or are held back as conflicts |
 | `haulpass ledger migrate` | moves a ledger to another hash as a job on the target that survives a dropped connection; see [Changing the hash](#changing-the-hash) |
@@ -40,7 +40,7 @@ Known limits of what exists:
 - A rerun reads every source the target already lists, to prove it equal. Size and modification time alone are never trusted.
 - The number of readers for that comparison follows what the kernel reports for the disk of the first file compared: one for a spinning disk, up to 8 otherwise. A USB adapter that reports an SSD as spinning gets one reader; a selection spread over both kinds of disk follows its first file.
 - `customs`, `import` and `housekeeping` on an SSH target end with their connection. Only `ledger migrate` runs as a job that survives a drop.
-- A run-time plugin and the haulpass that loads it have to be built from the same source, with the same Go version and flags. The release does not ship plugins, and a plugin for its `linux-amd64-plugins` archive has to be compiled inside a haulpass checkout: see [Run-time plugins](#run-time-plugins).
+- The release does not ship plugins. A plugin program runs on the machine haulpass runs on; on Windows it has to be something Windows can start directly, such as an `.exe`, and the socket transport there is not tested. See [Plugin programs](#plugin-programs).
 - A login script on the target that prints text for non-interactive logins breaks the protocol; haulpass says so when it happens.
 - Free space is checked on Linux targets only. A haul whose files land on several filesystems is checked against the one with the least room.
 - Tested on Linux amd64 only. The release also carries Linux arm64, macOS and Windows binaries; they compile and have not been run.
@@ -58,7 +58,7 @@ Known limits of what exists:
 | Customs officer | a worker doing those checks. |
 | Stamp | the ledger entry a file gets once it passes customs. No pass, no stamp. |
 | Ledger | the target's record of every stamped file and its hash. |
-| Plugin | Go code implementing one of haulpass's interfaces. |
+| Plugin | code that haulpass calls at set moments, such as after a haul: built in, or a program of its own in any language. |
 | Hook | a command or HTTP call declared in config, run at a lifecycle point. |
 
 ## Architecture
@@ -87,7 +87,7 @@ haulpass cannot be told "from machine A to machine B" while it runs on a third m
 | Host key | A must know B: connect once from A with `ssh`, or pass `--accept-new-host-key`. |
 | Agent | B needs haulpass too. From A: `~/.local/bin/haulpass agent install --to user@B`. |
 | A dropped login | the haul on A ends with your SSH session. Run it inside `tmux` or `screen` on A to keep it going; a rerun resumes either way. |
-| Plugins and the log file | are those of A: a `.so` on the workstation is not loaded, and the log is A's `~/.local/state/haulpass/haulpass.log`. |
+| Plugins and the log file | are those of A: a plugin on the workstation is not run, and the log is A's `~/.local/state/haulpass/haulpass.log`. |
 
 ## Protocol
 
@@ -214,7 +214,7 @@ These run on the target, where the files are. For an SSH target the client start
 | `haulpass import -d <folder> -s <originals>` | for files that arrived another way. Each original is hashed here; the copy at the matching path on the target is read back and hashed there; an equal copy gets its ledger line. Both sides work on several files at a time. A different or missing copy is refused. A file with no original cannot be imported. |
 | `haulpass housekeeping` | deletes trash older than `trash_days`, deletes part files untouched for `--part-days` (default 7), and runs a whole-library verify when `verify_days` is set and the last one is older. Does nothing while a transfer holds the root. |
 | `haulpass agent install --profile <name> --timer` | writes a systemd user service and timer on the target (`haulpass-<name>.timer`, no root needed) that run housekeeping on the `housekeeping` schedule. Without `loginctl enable-linger` on the target it only runs while that user is logged in; the command says so. |
-| `haulpass doctor` | checks settings, SSH login, agent version, root, required paths, free space against `min_free`, the ledger and the last verify. Free space is measured where a haul into the profile's `dest` would land (the root when there is none), and the line names the folder. |
+| `haulpass doctor` | checks settings, each plugin of the profile (a plugin program is started for a handshake and stopped again), SSH login, agent version, root, required paths, free space against `min_free`, the ledger and the last verify. Free space is measured where a haul into the profile's `dest` would land (the root when there is none), and the line names the folder. |
 
 ### The scan section
 
@@ -274,13 +274,11 @@ Keys: `tab` switches pane, arrows or `hjkl` move, `enter` opens, `backspace` goe
 
 ## Plugins
 
-Extension goes through the Go interfaces in the public [`plugin`](plugin/README.md) package.
-
 | Kind | How | Platforms | State |
 |---|---|---|---|
 | Hook | `after_haul = "<command>"` in a profile, or `--after-haul`. No code. | all | built |
-| Compile-time | a Go package that registers itself by name and is linked into haulpass | all | built (`hook` is one) |
-| Run-time | a `.so` named by absolute path in the profile's `plugins` list | Linux and macOS, in a haulpass built with cgo: your own build, or the release's `linux-amd64-plugins` archive | built |
+| Built in | a Go package that registers itself by name and is linked into haulpass | all | built (`hook` is one) |
+| A program | any executable that speaks the plugin protocol, named by absolute path in the profile's `plugins` list. Any language. | all | built |
 | On the target | filesystem plugins: mergerfs, btrfs | - | planned for v2 |
 | Ledger formats | other ledger layouts | - | planned for v2 |
 
@@ -290,57 +288,39 @@ A profile lists what it uses and gives each plugin its own section:
 [profile.library]
 to = "user@host"
 root = "/srv/library"
-plugins = ["/home/<you>/.local/lib/haulpass/jellyfin.so"]
+plugins = ["/home/<you>/.local/lib/haulpass/jellyfin"]
 after_haul = "notify-send 'haulpass' \"$HAULPASS_STAMPED files stamped\""
 
 [profile.library.plugin.jellyfin]
 url = "http://<jellyfin-host>:8096"
 ```
 
-Plugins are loaded and configured before anything is sent, so a wrong name or setting stops the run early. After the haul each one is told what was stamped. A plugin that fails then is a warning, not an error: the files are stamped already.
+Plugins are started and configured before anything is sent, so a wrong path or setting stops the run early. After the haul each one is told what was stamped, in the order of the list. A plugin that fails then is a warning, not an error: the files are stamped already, and the other plugins still run. Two plugins of one profile cannot have the same name.
 
 ### Hook
 
 Runs one command with `sh -c` on the machine haulpass runs on, only when the haul stamped at least one file. The stamped paths arrive on its stdin, one per line. The haul is described by `HAULPASS_PROFILE`, `HAULPASS_TARGET`, `HAULPASS_ROOT`, `HAULPASS_DEST`, `HAULPASS_STAMPED` (a count) and `HAULPASS_BYTES`. The command runs with your rights; treat a profile file like a script.
 
-### Run-time plugins
+### Plugin programs
 
-A run-time plugin is a Go `package main` that exports `func New() plugin.Plugin`. It lives in its own repository, not here. The author's own (Jellyfin library refresh, and later mergerfs and btrfs) are in [snskArora/tools](https://github.com/snskArora/tools) under `haulpass-plugins/`, each with its settings documented there.
-
-Go loads a `.so` only when it and the haulpass that loads it were compiled from the same haulpass source, with the same Go version and the same build flags. Anything else is refused with "plugin was built with a different version of package ...". There are two ways to get a matching pair.
-
-**Your own build of both.** Build haulpass from a checkout, and build the plugin against that same checkout:
-
-```bash
-go build -o haulpass ./cmd/haulpass            # in the haulpass tree; needs a C compiler, so the binary can load plugins
-cd <the plugin's module>                       # its go.mod resolves github.com/snskArora/haulpass to that same tree (a replace line)
-haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so
-haulpass plugin list                           # says whether this binary can load .so files
-```
-
-Such a plugin needs rebuilding only when the code of the `plugin` package, the Go version or the build flags change; changes elsewhere in haulpass leave an existing `.so` loadable.
-
-**The release's `linux-amd64-plugins` archive.** Its haulpass is built with `-trimpath`, and it loads a plugin only when that plugin was compiled the same way from inside a checkout of haulpass itself, at the release's tag:
-
-```bash
-go version ./haulpass                          # the archive's binary: prints the Go version it was built with, for example go1.27.5
-git clone --depth 1 --branch v1.0.0 https://github.com/snskArora/haulpass
-cp -r <the plugin's package folder> haulpass/jellyfin
-cd haulpass
-GOTOOLCHAIN=go1.27.5 CGO_ENABLED=1 go build -buildmode=plugin -trimpath -o ~/.local/lib/haulpass/jellyfin.so ./jellyfin
-```
+A plugin program is an ordinary executable. haulpass starts it, exchanges one line of JSON per message with it over its standard input and output, and stops it on exit. Every haulpass binary can use one, on every platform, and a plugin does not have to be rebuilt when haulpass or Go changes: only a new protocol version can break it. The protocol, a Go helper (`plugin.Serve`) and complete examples in Python and shell are in [plugin/README.md](plugin/README.md).
 
 | Point | Note |
 |---|---|
-| Inside the checkout | a plugin built in its own module is refused by the archive's haulpass, even when it is built with `-trimpath`. Compiled as a folder of the haulpass tree it loads. |
-| `-trimpath` | the release is built with it, so the plugin must be too. `haulpass plugin build` does not pass it: what it builds loads into a haulpass you built yourself, not into the archive's. |
-| Tag and Go version | the checkout must be the release's tag, and the Go version must be exactly the one `go version` printed. `GOTOOLCHAIN=<that version>` makes Go fetch and use it. |
-| The plugin folder | the plugin's `.go` files, without a `go.mod` of its own. A plugin that imports modules haulpass does not use needs them added to the checkout's `go.mod` first; that case has not been tried. |
-| Every release | build the plugin again for each release you install. |
+| Where it runs | on the machine haulpass runs on, with your rights. haulpass starts whatever file the profile names; treat a profile file like a script. |
+| Lifetime | one process per plugin for as long as haulpass runs. `haul` starts it for one run. The TUI keeps it across hauls. |
+| Secrets | a plugin may ask a question, such as an API key. The answer goes to the plugin's memory only: never to disk, the command line or the environment. It is asked again the next time haulpass starts. |
+| Its output | what a plugin writes to standard error goes to the [log file](#the-log-file), with the plugin's name in front. `haulpass plugin check` prints it to the terminal. |
+| Transport | standard input and output by default. A plugin can ask for a Unix socket in its first reply; haulpass then creates one that only your user can reach. |
+| Checking one | `haulpass plugin check <program>` starts it, shakes hands and prints its name, protocol version, transport and calls. `haulpass doctor` does the same for every plugin of a profile. |
+| A plugin that stops | is reported with its exit status and the last thing it wrote. The TUI starts it again for the next haul. |
+| Timeouts | 10 seconds for the handshake, 1 minute to configure (not counting the time a question waits for you), 5 minutes after a haul. A plugin that is late is stopped. |
 
-The archive's haulpass is linked against the system C library (glibc). The other release binaries are static and cannot load `.so` files; `haulpass plugin list` says which kind a binary is.
+The author's own plugins (Jellyfin library refresh, and later mergerfs and btrfs) are in [snskArora/tools](https://github.com/snskArora/tools) under `haulpass-plugins/`, each with its settings documented there.
 
 In the TUI the plugins of the starting profile are set up before the screen opens, so the key prompt appears in the terminal first. A profile switched to later that needs to ask is reported in the log with what to do.
+
+haulpass up to 1.0.0-rc.2 loaded Go `.so` files instead. Those are no longer loaded: a `.so` named in `plugins` is refused with a message that says so. The same plugin code becomes a program by ending in `func main() { plugin.Serve(New()) }` and a plain `go build`.
 
 ### Planned for v2: mergerfs and btrfs
 
@@ -393,7 +373,7 @@ What haulpass tells you is also appended to a plain text file, one line each, wi
 | Point | Behaviour |
 |---|---|
 | Where | `~/.local/state/haulpass/haulpass.log` (`$XDG_STATE_HOME/haulpass/` when that is set; the user cache folder on macOS and Windows). `HAULPASS_LOG=<path>` moves it, `HAULPASS_LOG=off` turns it off. |
-| What | the log panel of the TUI, and what `haul`, `customs`, `import`, `housekeeping` and `ledger migrate` print, errors included. A progress bar is not logged, only the lines that stay. |
+| What | the log panel of the TUI, and what `haul`, `customs`, `import`, `housekeeping` and `ledger migrate` print, errors included. A progress bar is not logged, only the lines that stay. Also what a plugin program writes to its standard error during `haul` or the TUI, under the tag `plugin` with the plugin's name. |
 | What not | output asked for with `--json`, and anything haulpass runs on a target for a client: the client keeps the record. Passwords and keys never reach it; the command line does. |
 | Size | at most 70000 lines. When it is full the oldest tenth is dropped. |
 | Several haulpass at once | they share the file; each write is locked. |
@@ -404,7 +384,7 @@ Follow it live with `tail -f ~/.local/state/haulpass/haulpass.log`.
 
 | Command | What |
 |---|---|
-| `haulpass plugin list`, `haulpass plugin build` | what this binary has built in and whether it can load `.so` files; build a run-time plugin against this source |
+| `haulpass plugin list`, `haulpass plugin check <program>` | what this binary has built in; start a plugin program, shake hands and show what it said |
 | `haulpass --version` | the version; an untagged build calls itself `dev-<first 8 hex digits of its own sha256>` |
 | headless mode | every command works without the TUI; `--json` gives machine-readable events and a closing summary, and the exit status is non-zero on any failure |
 | receipts (planned for v2) | a log on both ends of what was sent, when, and how it was verified |

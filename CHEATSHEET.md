@@ -72,11 +72,12 @@ On the target side `+` is a stamped file and `?` is a file the ledger does not k
 | Do | Command or setting |
 |---|---|
 | Run a command after each haul | `after_haul = "..."` in the profile, or `--after-haul "..."` |
-| Build a run-time plugin, for a haulpass you built yourself | in the plugin's own source folder: `haulpass plugin build ./jellyfin -o ~/.local/lib/haulpass/jellyfin.so` |
-| Build one for the release's `linux-amd64-plugins` archive | inside a haulpass checkout at the release's tag, with the plugin's folder copied in: `CGO_ENABLED=1 go build -buildmode=plugin -trimpath -o ~/.local/lib/haulpass/jellyfin.so ./jellyfin`, with the Go version `go version ./haulpass` prints. See the wiki, "Run-time plugins". |
-| Use it | `plugins = ["/home/<you>/.local/lib/haulpass/jellyfin.so"]` and a `[profile.<name>.plugin.jellyfin]` section with `url` |
+| Use a plugin program | `plugins = ["/home/<you>/.local/lib/haulpass/jellyfin"]` and a `[profile.<name>.plugin.jellyfin]` section with `url` |
+| Use several | `plugins = ["/path/one", "/path/two"]`: each runs after a haul, in this order, and an `after_haul` command runs last |
+| Check a plugin program | `haulpass plugin check /home/<you>/.local/lib/haulpass/jellyfin` |
+| Write one, in any language | the protocol and examples are in `plugin/README.md` |
 | Give the API key without being asked | `HAULPASS_JELLYFIN_API_KEY=... haulpass haul ...` |
-| What this binary supports | `haulpass plugin list` |
+| What is built in | `haulpass plugin list` |
 
 ## Profiles
 

@@ -78,6 +78,7 @@ Any setting flag overrides the profile for this run only.`,
 				if plugins, err = loadPlugins(s, terminalAsker); err != nil {
 					return err
 				}
+				defer plugins.close()
 			}
 
 			var dialer transport.Dialer
@@ -127,7 +128,11 @@ Any setting flag overrides the profile for this run only.`,
 						}
 					}
 				}
-				for _, line := range plugins.afterHaul(cmd.Context(), plugin.Report{Profile: name, Target: *s.To, Root: *s.Root, Dest: opt.Dest,
+				// the haul is over: Ctrl-C from here on gives up on the plugins
+				stop()
+				after, done := signal.NotifyContext(cmd.Context(), os.Interrupt)
+				defer done()
+				for _, line := range plugins.afterHaul(after, plugin.Report{Profile: name, Target: *s.To, Root: *s.Root, Dest: opt.Dest,
 					Stamped: stamped, Skipped: res.Skipped, Failed: len(res.Failed), Bytes: res.Bytes}) {
 					if asJSON {
 						_ = json.NewEncoder(out).Encode(map[string]any{"kind": "plugin", "message": line})

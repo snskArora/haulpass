@@ -50,38 +50,8 @@ jobs:
           name: haulpass-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
 
-  # The plugin flavour can load run-time plugins (.so). It links against the system C library, so it is built
-  # for Linux amd64 only. A plugin for it is compiled inside a checkout of this tag, with -trimpath and the Go
-  # version used here: see wiki.md, "Run-time plugins".
-  plugins:
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.x"
-          check-latest: true
-      - name: Build
-        env:
-          CGO_ENABLED: "1"
-        run: |
-          dir="haulpass-${TAG}-linux-amd64-plugins"
-          mkdir -p "dist/${dir}"
-          go build -trimpath -ldflags "-s -w -X main.version=${TAG#v}" -o "dist/${dir}/haulpass" ./cmd/haulpass
-          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
-          rm -r "dist/${dir}"
-          (cd dist && sha256sum "${dir}.tar.gz" > "${dir}.tar.gz.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: haulpass-linux-amd64-plugins
-          path: dist/*
-
   release:
-    needs: [build, plugins]
+    needs: build
     runs-on: ubuntu-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}

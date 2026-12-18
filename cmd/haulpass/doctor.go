@@ -11,6 +11,7 @@ import (
 
 	"github.com/snskArora/haulpass/internal/audit"
 	"github.com/snskArora/haulpass/internal/config"
+	"github.com/snskArora/haulpass/plugin"
 )
 
 // probeCmd is the target's half of doctor.
@@ -36,7 +37,7 @@ func doctorCmd() *cobra.Command {
 	var acceptNew bool
 	cmd := &cobra.Command{
 		Use:   "doctor [--profile name | --to user@host --root /path]",
-		Short: "Check that a target is ready: connection, agent version, root, required paths, free space, ledger",
+		Short: "Check that a profile is ready: plugins, connection, agent version, root, required paths, free space, ledger",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
@@ -55,6 +56,25 @@ func doctorCmd() *cobra.Command {
 				return errors.New("1 check failed")
 			}
 			say(true, "settings", fmt.Sprintf("%s:%s, ledger hash %s", *s.To, *s.Root, text(s.Hash, "sha256")))
+			for _, entry := range s.Plugins {
+				if !config.IsPluginPath(entry) {
+					_, err := plugin.New(entry)
+					say(err == nil, "plugin", func() string {
+						if err != nil {
+							return err.Error()
+						}
+						return entry + ", built in"
+					}())
+					continue
+				}
+				p, err := plugin.Load(entry, plugin.Options{Version: version})
+				if err != nil {
+					say(false, "plugin", strings.TrimPrefix(err.Error(), "plugin "))
+					continue
+				}
+				say(true, "plugin", entry+": "+p.Describe())
+				p.Close()
+			}
 			var h audit.Health
 			if *s.To == "local" {
 				h = library(s).Probe(s.RequirePaths, text(s.Dest, ""))

@@ -31,9 +31,9 @@ The server side is the same binary, started over your existing SSH login. There 
 | `verify` | checks every file against the ledger, on demand; a schedule can be enabled per profile |
 | Agent | the same binary as the client, installed over SSH to one or many targets, optional systemd user timer for housekeeping (trash purge, scheduled verify when enabled) |
 | Config | one file, several profiles over a shared base, interactive `config create` and `config update` |
-| Plugins | `after_haul` hook in the config, compile-time Go packages, run-time `.so` on Linux and macOS |
+| Plugins | `after_haul` hook in the config, built-in Go packages, and plugin programs in any language over a small JSON protocol |
 | Extras | `doctor`, dry run, headless mode with machine-readable events, a log file |
-| Releases | Linux, macOS and Windows binaries, and a Linux amd64 build that can load run-time plugins |
+| Releases | Linux, macOS and Windows binaries |
 
 ## v2
 
@@ -89,8 +89,8 @@ With a profile, the settings live in the config file:
 | `customs` (alias `verify`) | check the target's files against the ledger; `--scan` lists files the ledger does not know |
 | `import` | stamp files copied another way, after proof against the originals |
 | `housekeeping` | purge old trash and abandoned part files; verify when due |
-| `doctor` | check that a target is ready |
-| `plugin list`, `plugin build` | what is built in, and build a run-time plugin |
+| `doctor` | check that a profile's plugins and target are ready |
+| `plugin list`, `plugin check` | what is built in, and try out a plugin program |
 | `ledger migrate` | move the ledger to another hash, checking every file against its old hash first; runs as a job on the target |
 | `config create`, `update`, `list`, `show`, `use`, `example`, `path` | profiles |
 
@@ -109,7 +109,7 @@ With a profile, the settings live in the config file:
 | config | [internal/config](internal/config/README.md) |
 | TUI | [internal/tui](internal/tui/README.md) |
 | log file | [internal/logfile](internal/logfile/README.md) |
-| plugin interface | [plugin](plugin/README.md) |
+| plugin interface and protocol | [plugin](plugin/README.md) |
 | audit: verify, import, housekeeping on the target | [internal/audit](internal/audit/README.md) |
 
 ## Licence

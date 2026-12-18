@@ -53,6 +53,7 @@ func runTUI(cmd *cobra.Command, profile string, acceptNew bool) error {
 		return err
 	}
 	session := &sessionPlugins{sets: map[string]pluginSet{profile: first}}
+	defer session.close()
 	return tui.Run(tui.Deps{
 		AfterHaul: session.after,
 		Log:       func(line string) { journal.Line("tui", line) },

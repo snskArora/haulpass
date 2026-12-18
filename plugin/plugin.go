@@ -1,8 +1,9 @@
-// Package plugin is the interface between haulpass and its plugins. A plugin is a Go value with a name that
-// implements one or more of the extension interfaces below. It reaches haulpass in one of two ways:
+// Package plugin is the interface between haulpass and its plugins. A plugin has a name and implements one or
+// more of the extension interfaces below. It reaches haulpass in one of two ways:
 //
-//   - compile-time: its package calls Register from init and is imported by the haulpass being built;
-//   - run-time: it is built with -buildmode=plugin and exports "func New() plugin.Plugin"; a profile names the .so file.
+//   - built in: its package calls Register from init and is imported by the haulpass being built;
+//   - as a program: any executable that speaks the protocol in README.md; a profile names it by path. A Go
+//     program gets there by passing its Plugin to Serve.
 package plugin
 
 import (
@@ -27,15 +28,15 @@ type Configurer interface {
 
 // Report describes a haul that has finished.
 type Report struct {
-	Profile string
-	Target  string
-	Root    string
-	Dest    string
+	Profile string `json:"profile"`
+	Target  string `json:"target"`
+	Root    string `json:"root"`
+	Dest    string `json:"dest"`
 	// Stamped lists the files this haul stamped, as paths below Root.
-	Stamped []string
-	Skipped int
-	Failed  int
-	Bytes   uint64
+	Stamped []string `json:"stamped"`
+	Skipped int      `json:"skipped"`
+	Failed  int      `json:"failed"`
+	Bytes   uint64   `json:"bytes"`
 }
 
 // AfterHauler runs on the client once a haul is over. The note it returns is shown to the user.
@@ -48,7 +49,7 @@ var (
 	factories = map[string]func() Plugin{}
 )
 
-// Register makes a compile-time plugin available under its name. Each use gets a new value from the factory.
+// Register makes a built-in plugin available under its name. Each use gets a new value from the factory.
 func Register(name string, factory func() Plugin) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -63,7 +64,7 @@ func New(name string) (Plugin, error) {
 	f := factories[name]
 	mu.Unlock()
 	if f == nil {
-		return nil, fmt.Errorf("no plugin named %q is built into this haulpass (built in: %v); a run-time plugin is named by the path of its .so file", name, Names())
+		return nil, fmt.Errorf("no plugin named %q is built into this haulpass (built in: %v); a plugin that is a program is named by its absolute path", name, Names())
 	}
 	return f(), nil
 }

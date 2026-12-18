@@ -487,7 +487,7 @@ func (m *Model) plugins(j *job) tea.Cmd {
 	}
 	s, profile := j.settings, j.profile
 	r := plugin.Report{Profile: profile, Target: text(s.To), Root: text(s.Root), Dest: j.dest, Stamped: j.stamped,
-		Skipped: j.skipped, Failed: j.bad, Bytes: j.total}
+		Skipped: j.skipped, Failed: j.bad, Bytes: j.stampedBytes}
 	return func() tea.Msg { return pluginMsg(m.deps.AfterHaul(s, profile, r)) }
 }
 

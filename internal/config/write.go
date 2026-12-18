@@ -51,7 +51,7 @@ require_paths = []
 # verify_days = 30                # housekeeping verifies the library when the last check is older; unset: never
 # housekeeping = "daily"          # when the timer from "agent install --timer" runs (systemd calendar time)
 # after_haul = "notify-send haulpass \"$HAULPASS_STAMPED files stamped\""
-# plugins = ["/home/me/.local/lib/haulpass/jellyfin.so"]
+# plugins = ["/home/me/.local/lib/haulpass/jellyfin"]   # programs that speak the plugin protocol, by absolute path
 
 # What "customs --scan" walks when it looks for files the ledger does not know.
 # [profile.library.scan]
