@@ -100,7 +100,7 @@ Every config key is also a flag (`streams` is `--streams`) that overrides the pr
 | `compression` | auto | `auto`, `on` or `off` |
 | `no_compress` | built-in list | file types never test-compressed; `none` tests all |
 | `limit` | none | bandwidth cap per second, for example `20MiB` |
-| `min_free` | 0 | space that must stay free on the target |
+| `min_free` | 0 | space that must stay free on the filesystem the files land on |
 | `require_paths` | none | paths that must exist on the target, for example pool branch markers |
 | `trash_days` | 5 | how long a replaced file stays in the trash |
 | `[scan]` `docks` | whole root | the only folders `customs --scan` walks for untracked files |
@@ -117,6 +117,7 @@ Every config key is also a flag (`streams` is `--streams`) that overrides the pr
 | `note  resumed` | chunks from an earlier run were kept |
 | `comparing with the target` | originals the target already lists are being read to prove them equal; the other files travel meanwhile |
 | `held back, the target already has` | same path, other content: those files were not sent, everything else was; use `--overwrite` if you mean it |
+| `not enough space on the target` | the filesystem the files would land on is too full. The line names the folder it was measured at: the destination, or the deepest folder above it that exists |
 | `compression: X sent as Y` | what compression saved on the wire |
 
 ## Sources on another machine

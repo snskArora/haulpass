@@ -49,6 +49,15 @@ func FreeBytes(path string) (uint64, error) {
 	return st.Bavail * uint64(st.Bsize), nil
 }
 
+// Device identifies the filesystem a path is on; ok is false when that cannot be told.
+func Device(path string) (dev uint64, ok bool) {
+	var st unix.Stat_t
+	if unix.Stat(path, &st) != nil {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
 // Rotational reports whether the file lives on a spinning disk, as far as the kernel knows.
 func Rotational(path string) bool {
 	var st unix.Stat_t

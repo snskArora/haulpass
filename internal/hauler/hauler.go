@@ -400,7 +400,7 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 	}
 	// files that turn out to need sending later are checked as they join
 	if need > 0 && (p.free < need || p.free-need < opt.MinFree) {
-		return res, fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", need, p.free, opt.MinFree)
+		return res, p.short(need, opt.MinFree)
 	}
 	for _, it := range p.now {
 		r.emit(Event{Kind: Planned, Path: it.rel, Total: it.size})
@@ -490,7 +490,7 @@ func Haul(ctx context.Context, dialer transport.Dialer, opt Options, sources []s
 		}
 		tried++
 		if p.free < committed+it.size || p.free-(committed+it.size) < opt.MinFree {
-			err := fmt.Errorf("not enough space on the target: %d bytes to send, %d free, %d must stay free", committed+it.size, p.free, opt.MinFree)
+			err := p.short(committed+it.size, opt.MinFree)
 			res.Failed[it.rel] = err
 			r.emit(Event{Kind: Failed, Path: it.rel, Message: err.Error()})
 			return
@@ -836,7 +836,15 @@ type planned struct {
 	existing map[string]*wire.Existing
 	// conflicts are held back: the target has other content under the same path
 	conflicts, rels []string
-	free            uint64
+	// free is the room on the filesystem the files land on, which the target measured at the folder freeAt
+	free   uint64
+	freeAt string
+}
+
+// short says that what is to be sent does not fit.
+func (p *planned) short(need, keep uint64) error {
+	return fmt.Errorf("not enough space on the target: %s to send, %s free on the filesystem that holds %s, %s must stay free",
+		sizeText(need), sizeText(p.free), p.freeAt, sizeText(keep))
 }
 
 func (p *planned) conflict(it item, why string) {
@@ -860,7 +868,11 @@ func (r *run) preflight(items []item) (*planned, error) {
 	if len(pre.MissingRequired) > 0 {
 		return nil, fmt.Errorf("required paths missing on the target: %s", strings.Join(pre.MissingRequired, ", "))
 	}
-	p := &planned{existing: map[string]*wire.Existing{}, free: pre.FreeBytes}
+	p := &planned{existing: map[string]*wire.Existing{}, free: pre.FreeBytes, freeAt: pre.FreeAt}
+	if p.freeAt == "" {
+		// an agent from before the field measures at the root
+		p.freeAt = r.opt.Root
+	}
 	for _, e := range pre.Existing {
 		p.existing[e.Path] = e
 	}

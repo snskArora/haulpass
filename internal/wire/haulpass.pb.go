@@ -484,11 +484,14 @@ func (x *Existing) GetHasPart() bool {
 }
 
 type PreflightReply struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	Status          *Status                `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
-	FreeBytes       uint64                 `protobuf:"varint,2,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`
-	MissingRequired []string               `protobuf:"bytes,3,rep,name=missing_required,json=missingRequired,proto3" json:"missing_required,omitempty"`
-	Existing        []*Existing            `protobuf:"bytes,4,rep,name=existing,proto3" json:"existing,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Status *Status                `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	// free_bytes is the room on the filesystem the files land on, measured at the folder free_at. When they land
+	// on several filesystems it is the tightest one.
+	FreeBytes       uint64      `protobuf:"varint,2,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`
+	MissingRequired []string    `protobuf:"bytes,3,rep,name=missing_required,json=missingRequired,proto3" json:"missing_required,omitempty"`
+	Existing        []*Existing `protobuf:"bytes,4,rep,name=existing,proto3" json:"existing,omitempty"`
+	FreeAt          string      `protobuf:"bytes,5,opt,name=free_at,json=freeAt,proto3" json:"free_at,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -549,6 +552,13 @@ func (x *PreflightReply) GetExisting() []*Existing {
 		return x.Existing
 	}
 	return nil
+}
+
+func (x *PreflightReply) GetFreeAt() string {
+	if x != nil {
+		return x.FreeAt
+	}
+	return ""
 }
 
 type Chunk struct {
@@ -1827,13 +1837,14 @@ const file_haulpass_proto_rawDesc = "" +
 	"\vledger_hash\x18\x03 \x01(\fR\n" +
 	"ledgerHash\x12#\n" +
 	"\rcollides_with\x18\x04 \x01(\tR\fcollidesWith\x12\x19\n" +
-	"\bhas_part\x18\x05 \x01(\bR\ahasPart\"\xba\x01\n" +
+	"\bhas_part\x18\x05 \x01(\bR\ahasPart\"\xd3\x01\n" +
 	"\x0ePreflightReply\x12+\n" +
 	"\x06status\x18\x01 \x01(\v2\x13.haulpass.v1.StatusR\x06status\x12\x1d\n" +
 	"\n" +
 	"free_bytes\x18\x02 \x01(\x04R\tfreeBytes\x12)\n" +
 	"\x10missing_required\x18\x03 \x03(\tR\x0fmissingRequired\x121\n" +
-	"\bexisting\x18\x04 \x03(\v2\x15.haulpass.v1.ExistingR\bexisting\"\x9b\x01\n" +
+	"\bexisting\x18\x04 \x03(\v2\x15.haulpass.v1.ExistingR\bexisting\x12\x17\n" +
+	"\afree_at\x18\x05 \x01(\tR\x06freeAt\"\x9b\x01\n" +
 	"\x05Chunk\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x1a\n" +

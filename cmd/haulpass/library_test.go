@@ -114,6 +114,13 @@ func TestHousekeepingTidiesAndVerifiesWhenDue(t *testing.T) {
 	if out, _, err = run(t, "", append([]string{"doctor", "--require-paths", ".branch-x"}, base...)...); err == nil || !strings.Contains(out, "missing: .branch-x") {
 		t.Fatalf("doctor missed a required path: %v\n%s", err, out)
 	}
+	// free space is that of the filesystem a haul into the destination would land on, and the line names the folder
+	if out, _, err = run(t, "", append([]string{"doctor"}, base...)...); err != nil || !strings.Contains(out, "free on the filesystem that holds "+root+",") {
+		t.Fatalf("doctor without a destination: %v\n%s", err, out)
+	}
+	if out, _, err = run(t, "", append([]string{"doctor", "-d", "trip/new season"}, base...)...); err != nil || !strings.Contains(out, "free on the filesystem that holds "+filepath.Join(root, "trip")+",") {
+		t.Fatalf("doctor with a destination: %v\n%s", err, out)
+	}
 }
 
 type fakeShell struct{ ran []string }

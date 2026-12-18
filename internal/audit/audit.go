@@ -508,6 +508,7 @@ func (l Library) LastVerify() (at time.Time, bad int, ok bool) {
 type Health struct {
 	RootError  string   `json:"root_error,omitempty"`
 	Free       uint64   `json:"free"`
+	FreeAt     string   `json:"free_at,omitempty"`
 	Missing    []string `json:"missing,omitempty"`
 	Entries    int      `json:"entries"`
 	Ledger     string   `json:"ledger"`
@@ -516,8 +517,9 @@ type Health struct {
 	LastBad    int      `json:"last_bad,omitempty"`
 }
 
-// Probe looks at the library without changing it.
-func (l Library) Probe(require []string) Health {
+// Probe looks at the library without changing it. Free space is measured where files sent into dest, a folder
+// below the root, would land; an empty dest is the root itself.
+func (l Library) Probe(require []string, dest string) Health {
 	var h Health
 	led, name, err := l.open()
 	if err != nil {
@@ -525,7 +527,8 @@ func (l Library) Probe(require []string) Health {
 		return h
 	}
 	h.Ledger, h.Entries = name, len(led.Entries())
-	h.Free, _ = fsx.FreeBytes(l.Root)
+	h.FreeAt = fsx.Landing(l.Root, filepath.Join(l.Root, filepath.FromSlash(strings.Trim(filepath.ToSlash(dest), "/"))))
+	h.Free, _ = fsx.FreeBytes(h.FreeAt)
 	for _, p := range require {
 		full := p
 		if !filepath.IsAbs(p) {

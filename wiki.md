@@ -14,9 +14,9 @@ Built and tested (state of 2026-12-17):
 | `haulpass customs` (alias `verify`) | reads every ledger file back on the target, several at a time, and compares hashes; `--scan` adds files the ledger does not know, narrowed by the profile's `[scan]` section; `--path` narrows it |
 | `haulpass import` | stamps files that reached the target another way, each proven equal to its original |
 | `haulpass housekeeping` | trash purge, stale part files, verify when due; `agent install --timer` schedules it on the target |
-| `haulpass doctor` | connection, agent version, root, required paths, free space, ledger, last verify |
+| `haulpass doctor` | connection, agent version, root, required paths, free space (where a haul into the profile's `dest` would land), ledger, last verify |
 | `haulpass haul --repair` | the target reads back files it already has and replaces any that no longer match the original |
-| `haulpass haul` (alias `send`) | preflight (required paths, free space, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp. Files the target does not have start travelling at once; files its ledger already lists are compared in the background and join, are skipped, or are held back as conflicts |
+| `haulpass haul` (alias `send`) | preflight (required paths, free space on the filesystem the files land on, case collisions), parallel streams, chunked files, one read of the source, customs (read-back from disk after dropping the page cache), stamp. Files the target does not have start travelling at once; files its ledger already lists are compared in the background and join, are skipped, or are held back as conflicts |
 | `haulpass ledger migrate` | moves a ledger to another hash as a job on the target that survives a dropped connection; see [Changing the hash](#changing-the-hash) |
 | Log file | what haulpass prints is also kept in a text file capped at 70000 lines; see [The log file](#the-log-file) |
 | Hashes | sha256, xxh3-128, BLAKE3, each checked against its reference answer |
@@ -42,6 +42,7 @@ Known limits of what exists:
 - `customs`, `import` and `housekeeping` on an SSH target end with their connection. Only `ledger migrate` runs as a job that survives a drop.
 - A run-time plugin and the haulpass that loads it have to be built from the same source, with the same Go version and flags. The release does not ship plugins, and a plugin for its `linux-amd64-plugins` archive has to be compiled inside a haulpass checkout: see [Run-time plugins](#run-time-plugins).
 - A login script on the target that prints text for non-interactive logins breaks the protocol; haulpass says so when it happens.
+- Free space is checked on Linux targets only. A haul whose files land on several filesystems is checked against the one with the least room.
 - Tested on Linux amd64 only. The release also carries Linux arm64, macOS and Windows binaries; they compile and have not been run.
 
 ## Terms
@@ -105,7 +106,7 @@ Every frame has three parts:
 ### A transfer, step by step
 
 1. **Connect.** One SSH connection starts the agent and takes the root's lock. Both sides exchange protocol and program versions.
-2. **Preflight.** The client sends the destination and the file list. The agent answers with required paths, free space, existing paths, ledger entries and leftover part files. Files the target does not have start travelling at once. Files its ledger already lists are compared in the background while the others travel: each original is read and hashed here, and it is skipped (same content), sent (the target lost its copy), or held back as a conflict (other content). A haul with a conflict still hauls everything else; the conflicts are listed at the end and nothing of theirs is touched on the target. Free space is checked for the first set before a byte moves, and for each later file as it joins; one that no longer fits is refused on its own.
+2. **Preflight.** The client sends the destination and the file list. The agent answers with required paths, free space, existing paths, ledger entries and leftover part files. Files the target does not have start travelling at once. Files its ledger already lists are compared in the background while the others travel: each original is read and hashed here, and it is skipped (same content), sent (the target lost its copy), or held back as a conflict (other content). A haul with a conflict still hauls everything else; the conflicts are listed at the end and nothing of theirs is touched on the target. Free space is checked for the first set before a byte moves, and for each later file as it joins; one that no longer fits is refused on its own. The room is that of the filesystem the files land on, not of the root: the agent measures it at the destination folder, or at the deepest folder above it that exists. A root that holds mounts (a folder with a pool mounted inside it) is therefore judged by the disk that receives the files, and a refusal names the folder that was measured.
 3. **Data connections.** More SSH connections are opened, up to `streams`. (The path probe that will pick the count is planned for v2.)
 4. **Chunks.** Large files are cut into chunks and written at their offsets into a hidden `.part` file beside the destination. Each chunk frame names its file and offset, so any connection can carry any chunk. When a part file is left from an earlier run, the client first asks whether a chunk is already there and right.
 5. **Batches.** Small files travel many to a frame.
@@ -213,7 +214,7 @@ These run on the target, where the files are. For an SSH target the client start
 | `haulpass import -d <folder> -s <originals>` | for files that arrived another way. Each original is hashed here; the copy at the matching path on the target is read back and hashed there; an equal copy gets its ledger line. Both sides work on several files at a time. A different or missing copy is refused. A file with no original cannot be imported. |
 | `haulpass housekeeping` | deletes trash older than `trash_days`, deletes part files untouched for `--part-days` (default 7), and runs a whole-library verify when `verify_days` is set and the last one is older. Does nothing while a transfer holds the root. |
 | `haulpass agent install --profile <name> --timer` | writes a systemd user service and timer on the target (`haulpass-<name>.timer`, no root needed) that run housekeeping on the `housekeeping` schedule. Without `loginctl enable-linger` on the target it only runs while that user is logged in; the command says so. |
-| `haulpass doctor` | checks settings, SSH login, agent version, root, required paths, free space against `min_free`, the ledger and the last verify. |
+| `haulpass doctor` | checks settings, SSH login, agent version, root, required paths, free space against `min_free`, the ledger and the last verify. Free space is measured where a haul into the profile's `dest` would land (the root when there is none), and the line names the folder. |
 
 ### The scan section
 

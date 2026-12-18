@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -237,14 +238,51 @@ func (s *state) session(root, id string, control bool) error {
 	return nil
 }
 
+// tests replace these to stand in for several filesystems
+var (
+	freeBytes = fsx.FreeBytes
+	deviceOf  = fsx.Device
+)
+
+// room is the free space where files going into dirs land, and the folder it was measured at. A folder that does
+// not exist yet is measured at the deepest one above it that does, never above the root: a root can hold mounts,
+// and it is the filesystem under the destination that has to have the room. When the folders are on several
+// filesystems the tightest one is reported.
+func room(root string, dirs []string) (free uint64, at string, err error) {
+	spots := map[string]bool{}
+	for _, dir := range dirs {
+		spots[fsx.Landing(root, dir)] = true
+	}
+	if len(spots) == 0 {
+		spots[root] = true
+	}
+	names := make([]string, 0, len(spots))
+	for spot := range spots {
+		names = append(names, spot)
+	}
+	// a folder sorts before the folders in it, so each filesystem is measured at its shallowest spot
+	sort.Strings(names)
+	seen := map[uint64]bool{}
+	for _, spot := range names {
+		if dev, ok := deviceOf(spot); ok {
+			if seen[dev] {
+				continue
+			}
+			seen[dev] = true
+		}
+		n, err := freeBytes(spot)
+		if err != nil {
+			return 0, "", err
+		}
+		if at == "" || n < free {
+			free, at = n, spot
+		}
+	}
+	return free, at, nil
+}
+
 func (s *state) preflight(m *wire.Preflight) *wire.PreflightReply {
 	r := &wire.PreflightReply{}
-	free, err := fsx.FreeBytes(s.root)
-	if err != nil {
-		r.Status = fail(err)
-		return r
-	}
-	r.FreeBytes = free
 	for _, p := range m.RequirePaths {
 		full := p
 		if !filepath.IsAbs(p) {
@@ -295,6 +333,16 @@ func (s *state) preflight(m *wire.Preflight) *wire.PreflightReply {
 			r.Existing = append(r.Existing, e)
 		}
 	}
+	dirs := make([]string, 0, len(listings))
+	for dir := range listings {
+		dirs = append(dirs, dir)
+	}
+	free, at, err := room(s.root, dirs)
+	if err != nil {
+		r.Status = fail(err)
+		return r
+	}
+	r.FreeBytes, r.FreeAt = free, at
 	return r
 }
 

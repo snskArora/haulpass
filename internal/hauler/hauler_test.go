@@ -211,6 +211,32 @@ func TestPreflightRefusals(t *testing.T) {
 	}
 }
 
+// The room is that of the filesystem the files land on. The refusal names the folder it was measured at: the
+// deepest one on the way to the destination that exists, which is the root only when nothing below it does.
+func TestSpaceShortageNamesTheFolderThatWasMeasured(t *testing.T) {
+	src, _ := makeTree(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := options(root, "sha256")
+	opt.MinFree = 1 << 62
+	_, err = hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err == nil || !strings.Contains(err.Error(), "free on the filesystem that holds "+root+", ") {
+		t.Fatalf("with no destination yet: %v", err)
+	}
+	if strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("sizes are not in readable units: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "videos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = hauler.Haul(context.Background(), agent.Local{}, opt, []string{src}, nil)
+	if err == nil || !strings.Contains(err.Error(), "free on the filesystem that holds "+filepath.Join(root, "videos")+",") {
+		t.Fatalf("with part of the destination there: %v", err)
+	}
+}
+
 func TestSecondClientIsLockedOut(t *testing.T) {
 	src, _ := makeTree(t)
 	root := t.TempDir()

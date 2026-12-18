@@ -58,9 +58,12 @@ message Existing {
 
 message PreflightReply {
   Status status = 1;
+  // free_bytes is the room on the filesystem the files land on, measured at the folder free_at. When they land
+  // on several filesystems it is the tightest one.
   uint64 free_bytes = 2;
   repeated string missing_required = 3;
   repeated Existing existing = 4;
+  string free_at = 5;
 }
 
 message Chunk {
